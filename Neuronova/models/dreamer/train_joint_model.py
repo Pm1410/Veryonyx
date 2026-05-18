@@ -8,16 +8,21 @@ from torch.utils.data import DataLoader, TensorDataset
 import torch.nn.functional as F
 
 # === Path Setup ===
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, "../../.."))
+os.chdir(PROJECT_ROOT)
+
 ROOT = "Neuronova"
 sys.path.append(os.path.abspath(ROOT))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, "..")))
 
 # === Imports ===
 from models.ssl_encoder import SSLTransformerEncoder
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.dreamer.dreamer_ppo import DreamerPPOPolicy, DreamerValueNet
 from utils.logger import logger as _log  # assuming logger object imported as _log
 from utils.io_utils import load_csv_data
+
 
 # === Load Config ===
 CONFIG_PATH = os.path.join(ROOT, "config", "dreamer_config.yaml")
@@ -100,8 +105,18 @@ def load_raw_observations(symbols):
     all_obs = []
     for symbol in symbols:
         for interval in INTERVALS:
-            path = os.path.join(DATA_PATH, f"{symbol}/{interval}/indicators_mtf.csv")
-            df = load_csv_data(path)
+            csv_path = os.path.join(DATA_PATH, f"{symbol}/{interval}/indicators_mtf.csv")
+            parquet_path = os.path.join(DATA_PATH, f"{symbol}/{interval}/indicators_mtf.parquet")
+            try:
+                if os.path.exists(parquet_path):
+                    import pandas as pd
+                    df = pd.read_parquet(parquet_path)
+                else:
+                    df = load_csv_data(csv_path)
+            except Exception as e:
+                _log.error(f"❌ Failed to load {csv_path} or {parquet_path}: {e}")
+                continue
+
             if df.empty:
                 continue
 
