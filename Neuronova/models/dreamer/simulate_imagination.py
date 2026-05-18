@@ -76,14 +76,19 @@ _log.info("🤖 PPO policy ready.")
 # === Imagination Function ===
 def generate_imagined_data(symbol: str, timeframe: str):
     input_csv = os.path.join(REAL_CSV_DIR, symbol, timeframe, "indicators_mtf.csv")
+    input_parquet = os.path.join(REAL_CSV_DIR, symbol, timeframe, "indicators_mtf.parquet")
     output_csv = os.path.join(OUTPUT_DIR, symbol, timeframe, "imagined_latents.csv")
     os.makedirs(os.path.dirname(output_csv), exist_ok=True)
 
-    if not os.path.exists(input_csv):
-        _log.error(f"❌ Missing input file: {input_csv}")
+    if os.path.exists(input_parquet):
+        df = pd.read_parquet(input_parquet)
+    elif os.path.exists(input_csv):
+        df = load_csv_data(input_csv)
+    else:
+        _log.error(f"❌ Missing input file: {input_csv} or {input_parquet}")
         return
 
-    df = load_csv_data(input_csv).select_dtypes(include=[np.number]).dropna()
+    df = df.select_dtypes(include=[np.number]).dropna()
 
     # Adjust dimensions
     current_dim = df.shape[1]

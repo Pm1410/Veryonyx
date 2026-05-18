@@ -51,16 +51,20 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 def train_world_model_for(symbol: str, timeframe: str):
     _log.info(f"🌍 Training world model for {symbol}-{timeframe}")
 
-    # === Load CSV ===
+    # === Load CSV / Parquet ===
     csv_path = os.path.join(DATA_PATH, f"{symbol}/{timeframe}/indicators_mtf.csv")
+    parquet_path = os.path.join(DATA_PATH, f"{symbol}/{timeframe}/indicators_mtf.parquet")
     try:
-        df = load_csv_data(csv_path)
+        if os.path.exists(parquet_path):
+            df = pd.read_parquet(parquet_path)
+        else:
+            df = load_csv_data(csv_path)
     except Exception as e:
-        _log.debug(f"[SKIP] Failed to load CSV: {csv_path} | {e}")
+        _log.debug(f"[SKIP] Failed to load data: {csv_path} or {parquet_path} | {e}")
         return
 
     if df.empty or df.shape[0] < 2:
-        _log.debug(f"[SKIP] Not enough rows in data: {csv_path}")
+        _log.debug(f"[SKIP] Not enough rows in data: {csv_path} or {parquet_path}")
         return
 
     df = df.select_dtypes(include=[np.number]).dropna()
