@@ -82,6 +82,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-05-18 16:11
-Stopped at: Phase 5 context gathered
-Resume file: .planning/phases/05-ultimate-world-model/05-CONTEXT.md
+Last session: 2026-05-18 16:13
+Stopped at: Phase 5 planning completed
+Resume file: .planning/phases/05-ultimate-world-model/05-PLAN.md
