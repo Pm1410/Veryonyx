@@ -42,7 +42,7 @@ EPOCHS = config["world_model"]["epochs"]
 LEARNING_RATE = config["world_model"]["lr"]
 SYMBOLS = config["world_model"]["symbols"]
 DATA_PATH = os.path.join(ROOT, "data")
-OUTPUT_DIR = config["world_model"]["path"]
+OUTPUT_DIR = os.path.join(ROOT, config["world_model"]["path"])
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -137,7 +137,7 @@ def train_world_model_for(symbol: str, timeframe: str):
 
     # === Save Trained Model ===
     model_filename = f"{symbol}_{timeframe}_world_model.pth"
-    model_path = os.path.join("Neuronova", OUTPUT_DIR, model_filename)
+    model_path = os.path.join(OUTPUT_DIR, model_filename)
     torch.save(world_model.state_dict(), model_path)
     _log.success(f"✅ World model saved: {model_path}")
 
