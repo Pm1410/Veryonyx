@@ -1,0 +1,71 @@
+# ================================
+#  Neuronova: Position Sizing Config
+# ================================
+
+# === General Settings ===
+default_position_size: 0.01   # in lot or % of capital
+capital_allocation_mode: "dynamic"  # options: "fixed", "dynamic", "regime_aware"
+
+# === Capital Management ===
+max_position_per_trade_pct: 2.0    # max % of total capital
+max_total_open_risk_pct: 10.0      # limit total risk across all open trades
+risk_per_trade_pct: 1.0            # risk capital per trade (for SL-based sizing)
+slippage_buffer_pct: 0.05          # buffer to account for slippage and fees
+
+# === Leverage Settings ===
+use_leverage: true
+leverage_mode: "risk_based"  # options: "fixed", "risk_based", "adaptive"
+max_leverage: 5.0
+min_leverage: 1.0
+leverage_by_volatility:
+  low: 3.0
+  medium: 2.0
+  high: 1.0
+
+# === Volatility Buckets ===
+volatility_thresholds:
+  low: 0.015
+  medium: 0.03
+  high: 0.06
+
+# === SL/TP-Linked Sizing ===
+use_sl_tp_based_sizing: true
+sl_tp_confidence_scaling: true
+confidence_multiplier_range: [0.5, 1.5]  # Scale based on SL/TP model confidence
+reward_risk_ratio_target: 2.0
+adjust_position_if_rr_below_threshold: true
+min_rr_threshold: 1.2
+
+# === Regime-Aware Adjustments ===
+regime_position_adjustment:
+  mean_reversion: 0.8
+  trend_following: 1.2
+  high_volatility_scalping: 0.6
+  do_nothing: 0.0
+
+# === Exposure Filters ===
+exposure_control_enabled: true
+max_long_exposure_pct: 70.0
+max_short_exposure_pct: 70.0
+sector_exposure_cap_pct: 40.0  # if using sector classification
+
+# === Auto-Compounding Settings ===
+enable_auto_compounding: true
+compound_on: "weekly"  # options: "daily", "weekly", "monthly"
+reinvest_rate_pct: 100  # how much of realized profits are reinvested
+
+# === Adaptive Scaling Rules ===
+adaptive_scale_up_on_winning_streak: true
+scale_up_factor_per_win: 1.05
+adaptive_scale_down_on_losing_streak: true
+scale_down_factor_per_loss: 0.9
+streak_lookback_window: 5
+max_scale_multiplier: 2.0
+min_scale_multiplier: 0.5
+
+# === Emergency Risk-Off Switch ===
+emergency_position_cut:
+  enabled: true
+  max_daily_drawdown_pct: 5.0
+  max_weekly_drawdown_pct: 10.0
+  cool_down_period_minutes: 60

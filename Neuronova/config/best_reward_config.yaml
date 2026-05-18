@@ -1,0 +1,8 @@
+reward_shaper:
+  reward_buy: 1.5
+  reward_sell: 1.5
+  reward_hold: 0.5
+  penalty_action_flip: 0.6247452999294766
+  reward_scaling: 0.0007278390713624366
+  reward_profit: 3
+  penalty_loss: 3

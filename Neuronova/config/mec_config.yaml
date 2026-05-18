@@ -1,0 +1,13 @@
+thresholds:
+  long: 0.3
+  short: 0.05
+  hold: 0.2
+
+smoothing:
+  enabled: true
+  window: 5
+
+ehp_weights:
+  long: 1.0
+  short: 1.2
+  hold: 0.8

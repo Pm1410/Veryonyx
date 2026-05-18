@@ -1,0 +1,475 @@
+"""
+👑 King Meta Backtest Engine — ULTIMATE STRESS TEST EDITION
+============================================================
+Realistic simulation with:
+  • Dynamic Kelly position sizing (capped)
+  • Slippage model (volatility-scaled)
+  • Bid-ask spread cost
+  • Per-trade borrow/funding cost (short positions)
+  • Consecutive loss circuit-breaker (drawdown pause)
+  • Regime-aware risk multiplier (high-vol = half size)
+  • Confidence-tier filtering (no weak signals)
+  • Intrabar worst-case exit (high/low wick check for SL)
+  • Rolling Sharpe / underwater time tracking
+  • Full multi-panel analytics dashboard (8 panels)
+"""
+
+import os, sys, argparse, logging, warnings
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.ticker import FuncFormatter
+
+warnings.filterwarnings("ignore")
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+os.chdir(PROJECT_ROOT)
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 👑 %(levelname)s: %(message)s")
+
+# ── Config ────────────────────────────────────────────────────────────────────
+START_BALANCE       = 10_000
+TAKE_PROFIT         = 0.015       # 1.5% — matches triple-barrier label TP
+STOP_LOSS           = 0.005       # 0.5% — tight SL for good R:R at 67% precision
+HOLD_PERIOD         = 120         # 30 hours — give enough time to hit 1.5% TP on low vol BTC
+FEE                 = 0.00075     # 0.075% taker (Binance VIP0)
+SPREAD              = 0.0002      # bid-ask spread half-cost (Binance futures ~0.02%)
+SLIPPAGE_VOL_MULT   = 0.02        # slippage = 0.02 × local_vol (realistic for liquid perps)
+BORROW_RATE_PER_CANDLE = 0.000003  # ~0.03% daily funding on shorts
+KELLY_FRACTION      = 0.25        # fractional Kelly
+MAX_POSITION_PCT    = 0.20        # never risk >20% of balance
+CONFIDENCE_MIN      = 0.6        # min prob on winning class (lowered to see trades in shallow PnC sweep)
+MIN_TRADE_GAP       = 6           # min candles between trades (avoid firing every bar)
+CONFIDENCE_TIERS    = {           # size multiplier by confidence band
+    0.80: 1.0,
+    0.65: 0.75,
+    0.55: 0.50,
+    0.45: 0.30,
+}
+MAX_CONSEC_LOSSES   = 5           # circuit-breaker: pause after N consecutive SL
+PAUSE_CANDLES       = 24          # candles to pause after circuit-breaker trips
+HIGH_VOL_THRESHOLD  = 1.5         # if current vol > 1.5× rolling median → half size
+ENTRY_DELAY         = 1           # candles after signal before fill
+
+
+# ── Loaders ───────────────────────────────────────────────────────────────────
+def load_king_predictions(symbol, interval):
+    path = f"data/processed/{symbol}/{interval}/soft_preds/king_meta_oof.csv"
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"❌ King predictions not found: {path}")
+    df = pd.read_csv(path)
+    if "timestamp" not in df.columns:
+        for cand in ("index", "Unnamed: 0"):
+            if cand in df.columns:
+                df = df.rename(columns={cand: "timestamp"}); break
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df = df.dropna(subset=["timestamp"]).drop_duplicates("timestamp").set_index("timestamp").sort_index()
+    logging.info(f"✅ Loaded King predictions: {len(df):,} rows")
+    return df
+
+
+def load_prices(symbol, interval):
+    path = f"data/{symbol}/{interval}/labeled.parquet"
+    df = pd.read_parquet(path)
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        df = df.set_index("timestamp")
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    logging.info(f"✅ Loaded prices: {len(df):,} rows  ({df.index[0]} → {df.index[-1]})")
+    return df[["open", "high", "low", "close", "volume"]]
+
+
+# ── Metrics ───────────────────────────────────────────────────────────────────
+def max_drawdown(curve):
+    if len(curve) == 0: return 0.0
+    rm = np.maximum.accumulate(curve)
+    return float(((rm - curve) / np.where(rm == 0, 1, rm)).max())
+
+def sharpe(returns, periods_per_year=96*252):
+    r = np.array(returns)
+    if len(r) < 2 or r.std() == 0: return 0.0
+    return float(np.sqrt(periods_per_year) * r.mean() / r.std())
+
+def sortino(returns, periods_per_year=96*252):
+    r = np.array(returns)
+    neg = r[r < 0]
+    if len(neg) < 2 or neg.std() == 0: return 0.0
+    return float(np.sqrt(periods_per_year) * r.mean() / neg.std())
+
+def profit_factor(returns):
+    gains  = sum(r for r in returns if r > 0)
+    losses = sum(-r for r in returns if r < 0)
+    return round(gains / losses, 4) if losses > 0 else float("inf")
+
+def rolling_sharpe(returns, window=200):
+    r = pd.Series(returns)
+    mu = r.rolling(window).mean()
+    sd = r.rolling(window).std()
+    return (mu / sd.replace(0, np.nan) * np.sqrt(96*252)).fillna(0).values
+
+def underwater_pct(curve):
+    rm = np.maximum.accumulate(curve)
+    return float(np.mean(curve < rm)) * 100
+
+
+# ── Core Simulation ───────────────────────────────────────────────────────────
+def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
+             conf_min=CONFIDENCE_MIN, hold_period=HOLD_PERIOD):
+
+    merged = price_df.join(pred_df[["prob_down", "prob_neutral", "prob_up"]], how="inner").dropna()
+    if len(merged) < 500:
+        raise ValueError(f"❌ Only {len(merged)} overlapping rows — not enough data.")
+    logging.info(f"📊 Overlapping rows for backtest: {len(merged):,}")
+
+    opens  = merged["open"].values
+    highs  = merged["high"].values
+    lows   = merged["low"].values
+    closes = merged["close"].values
+    p_down = merged["prob_down"].values
+    p_neut = merged["prob_neutral"].values
+    p_up   = merged["prob_up"].values
+    n      = len(merged)
+
+    # Rolling volatility (std of returns over 50 candles)
+    log_ret = np.diff(np.log(closes + 1e-9))
+    log_ret = np.insert(log_ret, 0, 0.0)
+    vol_roll = pd.Series(log_ret).rolling(50).std().fillna(method="bfill").values
+    vol_median = np.median(vol_roll[vol_roll > 0])
+
+    balance      = float(START_BALANCE)
+    equity_curve = []
+    trade_log    = []
+    returns_list = []
+
+    consec_losses  = 0
+    pause_until    = -1
+    last_trade_bar = -MIN_TRADE_GAP
+
+    for i in range(n - ENTRY_DELAY - hold_period - 1):
+        equity_curve.append(balance)
+
+        # Circuit-breaker pause
+        if i < pause_until:
+            continue
+
+        # Minimum gap between trades — prevents firing on every candle
+        if i - last_trade_bar < MIN_TRADE_GAP:
+            continue
+
+        probs      = np.array([p_down[i], p_neut[i], p_up[i]])
+        signal     = int(np.argmax(probs))
+        confidence = float(probs[signal])
+
+        if signal == 1 or confidence < conf_min:
+            continue
+
+        # Confidence-tier size multiplier
+        size_mult = 0.0
+        for thresh, mult in sorted(CONFIDENCE_TIERS.items(), reverse=True):
+            if confidence >= thresh:
+                size_mult = mult; break
+        if size_mult == 0:
+            continue
+
+        # Regime vol filter — halve size in high-vol regime
+        cur_vol = vol_roll[i]
+        if cur_vol > HIGH_VOL_THRESHOLD * vol_median:
+            size_mult *= 0.5
+
+        direction = 1 if signal == 2 else -1  # long=+1, short=-1
+
+        # Slippage (volatility-scaled, always against us)
+        slippage = cur_vol * SLIPPAGE_VOL_MULT
+        entry_px = opens[i + ENTRY_DELAY]
+        # For longs: pay more (1 + slip + spread). For shorts: receive less (1 - slip - spread).
+        entry_px = entry_px * (1 + direction * (slippage + SPREAD))
+
+        # Kelly position sizing
+        win_rate = confidence
+        rr       = tp / sl
+        kelly    = (win_rate * rr - (1 - win_rate)) / rr
+        kelly    = max(0.01, min(kelly, MAX_POSITION_PCT)) * KELLY_FRACTION * size_mult
+        risk_amt = balance * kelly
+
+        # Bar-by-bar exit with intrabar wick check for SL
+        exit_px    = closes[i + ENTRY_DELAY + hold_period]
+        hit_tp = hit_sl = False
+        funding_cost = 0.0
+
+        for h in range(1, hold_period + 1):
+            bar_hi  = highs[i + ENTRY_DELAY + h]
+            bar_lo  = lows[i + ENTRY_DELAY + h]
+            bar_cls = closes[i + ENTRY_DELAY + h]
+
+            # Intrabar worst-case: check wick hit SL before TP (conservative)
+            if direction == 1:
+                sl_hit_px = entry_px * (1 - sl)
+                tp_hit_px = entry_px * (1 + tp)
+                if bar_lo <= sl_hit_px:
+                    exit_px = sl_hit_px; hit_sl = True; break
+                if bar_hi >= tp_hit_px:
+                    exit_px = tp_hit_px; hit_tp = True; break
+            else:
+                sl_hit_px = entry_px * (1 + sl)
+                tp_hit_px = entry_px * (1 - tp)
+                if bar_hi >= sl_hit_px:
+                    exit_px = sl_hit_px; hit_sl = True; break
+                if bar_lo <= tp_hit_px:
+                    exit_px = tp_hit_px; hit_tp = True; break
+
+            # Funding cost accumulates per candle on shorts
+            if direction == -1:
+                funding_cost += BORROW_RATE_PER_CANDLE
+
+        raw_pnl   = direction * (exit_px - entry_px) / entry_px
+        # Spread already baked into entry_px; only subtract fee + funding
+        net_trade = raw_pnl - FEE - funding_cost           # trade return after all costs
+        pnl       = net_trade * kelly                       # scale by position size fraction
+        balance  *= (1 + pnl)
+        balance  = max(balance, 0.01)
+        last_trade_bar = i
+
+        returns_list.append(pnl)
+
+        if hit_sl:
+            consec_losses += 1
+            if consec_losses >= MAX_CONSEC_LOSSES:
+                logging.warning(f"⚡ Circuit-breaker tripped at candle {i} — pausing {PAUSE_CANDLES} candles")
+                pause_until   = i + PAUSE_CANDLES
+                consec_losses = 0
+        else:
+            consec_losses = 0
+
+        trade_log.append({
+            "timestamp":   merged.index[i],
+            "signal":      "long" if direction == 1 else "short",
+            "confidence":  round(confidence, 4),
+            "size_mult":   round(size_mult, 3),
+            "kelly_frac":  round(kelly, 4),
+            "entry_px":    round(entry_px, 4),
+            "exit_px":     round(exit_px, 4),
+            "slippage_pct":round(slippage * 100, 5),
+            "funding_cost":round(funding_cost, 6),
+            "raw_pnl_pct": round(raw_pnl * 100, 4),
+            "net_pnl_pct": round(pnl * 100, 4),
+            "exit_type":   "TP" if hit_tp else ("SL" if hit_sl else "HOLD_EXP"),
+            "balance":     round(balance, 2),
+        })
+
+    curve     = np.array(equity_curve)
+    rets      = np.array(returns_list)
+    nonzero   = [r for r in returns_list if r != 0]
+    wins      = sum(1 for r in nonzero if r > 0)
+    tp_exits  = sum(1 for t in trade_log if t["exit_type"] == "TP")
+    sl_exits  = sum(1 for t in trade_log if t["exit_type"] == "SL")
+    exp_exits = sum(1 for t in trade_log if t["exit_type"] == "HOLD_EXP")
+    mdd       = max_drawdown(curve)
+    ret_pct   = 100 * (balance - START_BALANCE) / START_BALANCE
+
+    return {
+        "equity_curve":     curve,
+        "returns_list":     returns_list,
+        "trade_log":        pd.DataFrame(trade_log),
+        "final_balance":    round(balance, 2),
+        "return_pct":       round(ret_pct, 3),
+        "num_trades":       len(nonzero),
+        "winrate":          round(100 * wins / max(len(nonzero), 1), 2),
+        "max_drawdown_pct": round(100 * mdd, 3),
+        "sharpe":           round(sharpe(rets), 4),
+        "sortino":          round(sortino(rets), 4),
+        "profit_factor":    profit_factor(returns_list),
+        "calmar":           round(ret_pct / (100 * mdd), 4) if mdd > 0 else float("inf"),
+        "underwater_pct":   round(underwater_pct(curve), 2),
+        "avg_net_pnl_pct":  round(float(np.mean(nonzero)) * 100, 5) if nonzero else 0,
+        "tp_exits": tp_exits, "sl_exits": sl_exits, "hold_exp_exits": exp_exits,
+        "total_slippage_cost": round(sum(t["slippage_pct"] for t in trade_log) / 100, 4),
+        "total_funding_cost":  round(sum(t["funding_cost"] for t in trade_log), 4),
+    }
+
+
+# ── Plot ──────────────────────────────────────────────────────────────────────
+def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min):
+    curve    = stats["equity_curve"]
+    tlog     = stats["trade_log"]
+    rets     = stats["returns_list"]
+    x        = np.arange(len(curve))
+    BG       = "#0d1117"
+    PANEL    = "#161b22"
+    BORDER   = "#30363d"
+    GREEN    = "#39d353"
+    RED      = "#f85149"
+    BLUE     = "#58a6ff"
+    YELLOW   = "#d29922"
+    GREY     = "#8b949e"
+
+    fig = plt.figure(figsize=(20, 14), facecolor=BG)
+    gs  = gridspec.GridSpec(4, 3, figure=fig, hspace=0.55, wspace=0.35)
+
+    def style(ax, title=""):
+        ax.set_facecolor(PANEL)
+        ax.tick_params(colors=GREY, labelsize=8)
+        for sp in ax.spines.values(): sp.set_edgecolor(BORDER)
+        if title: ax.set_title(title, color="white", fontsize=9, pad=6)
+
+    # 1. Equity curve (full width)
+    ax1 = fig.add_subplot(gs[0, :])
+    style(ax1)
+    ax1.fill_between(x, START_BALANCE, curve, where=curve >= START_BALANCE, color=GREEN, alpha=0.2)
+    ax1.fill_between(x, START_BALANCE, curve, where=curve < START_BALANCE,  color=RED,   alpha=0.2)
+    ax1.plot(x, curve, color=BLUE, linewidth=1.2)
+    ax1.axhline(START_BALANCE, color=GREY, linewidth=0.7, linestyle="--", alpha=0.6)
+    ax1.set_yscale("log")
+    ax1.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v:,.0f}"))
+    ax1.set_ylabel("Balance ($, log)", color=GREY, fontsize=8)
+    title_str = (f"👑 King Meta — {symbol} {interval}  |  "
+                 f"Return: {stats['return_pct']:+.2f}%  |  Sharpe: {stats['sharpe']:.2f}  |  "
+                 f"Sortino: {stats['sortino']:.2f}  |  DD: {stats['max_drawdown_pct']:.2f}%  |  "
+                 f"TP={tp*100:.1f}%  SL={sl*100:.1f}%  ConfMin={conf_min:.2f}")
+    ax1.set_title(title_str, color="white", fontsize=10, pad=8)
+
+    # 2. Drawdown (full width)
+    ax2 = fig.add_subplot(gs[1, :])
+    style(ax2, "Drawdown (%)")
+    rm     = np.maximum.accumulate(curve)
+    dd_pct = 100 * (rm - curve) / np.where(rm == 0, 1, rm)
+    ax2.fill_between(x, 0, -dd_pct, color=RED, alpha=0.4)
+    ax2.plot(x, -dd_pct, color=RED, linewidth=0.8)
+    ax2.set_ylabel("Drawdown (%)", color=GREY, fontsize=8)
+
+    # 3. Rolling Sharpe
+    ax3 = fig.add_subplot(gs[2, 0])
+    style(ax3, "Rolling Sharpe (200-trade window)")
+    rs = rolling_sharpe(rets, window=200)
+    rs_x = np.arange(len(rs))
+    ax3.plot(rs_x, rs, color=BLUE, linewidth=0.9)
+    ax3.axhline(0, color=GREY, linewidth=0.6, linestyle="--")
+    ax3.axhline(1, color=GREEN, linewidth=0.6, linestyle=":", alpha=0.7)
+
+    # 4. Exit type pie
+    ax4 = fig.add_subplot(gs[2, 1])
+    style(ax4, "Exit Type Distribution")
+    labels = ["TP Hit", "SL Hit", "Hold Exp"]
+    sizes  = [stats["tp_exits"], stats["sl_exits"], stats["hold_exp_exits"]]
+    colors = [GREEN, RED, YELLOW]
+    valid  = [(l, s, c) for l, s, c in zip(labels, sizes, colors) if s > 0]
+    if valid:
+        ax4.pie([s for _, s, _ in valid], labels=[l for l, _, _ in valid],
+                colors=[c for _, _, c in valid], autopct="%1.1f%%",
+                textprops={"color": "white", "fontsize": 8})
+
+    # 5. PnL distribution
+    ax5 = fig.add_subplot(gs[2, 2])
+    style(ax5, "Net PnL Distribution (%)")
+    if not tlog.empty and "net_pnl_pct" in tlog.columns:
+        pnl_vals = tlog["net_pnl_pct"].values
+        ax5.hist(pnl_vals[pnl_vals > 0], bins=40, color=GREEN, alpha=0.75, label="Wins")
+        ax5.hist(pnl_vals[pnl_vals < 0], bins=40, color=RED,   alpha=0.75, label="Losses")
+        ax5.axvline(0, color="white", linewidth=0.8, linestyle="--")
+        ax5.legend(facecolor=BORDER, labelcolor="white", fontsize=7)
+    ax5.set_xlabel("Net PnL %", color=GREY, fontsize=8)
+
+    # 6. Confidence distribution of taken trades
+    ax6 = fig.add_subplot(gs[3, 0])
+    style(ax6, "Confidence at Entry")
+    if not tlog.empty and "confidence" in tlog.columns:
+        ax6.hist(tlog["confidence"].values, bins=40, color=BLUE, alpha=0.75)
+    ax6.set_xlabel("Confidence", color=GREY, fontsize=8)
+
+    # 7. Kelly fraction distribution
+    ax7 = fig.add_subplot(gs[3, 1])
+    style(ax7, "Position Size (Kelly Fraction)")
+    if not tlog.empty and "kelly_frac" in tlog.columns:
+        ax7.hist(tlog["kelly_frac"].values, bins=40, color=YELLOW, alpha=0.75)
+    ax7.set_xlabel("Kelly Fraction", color=GREY, fontsize=8)
+
+    # 8. Cumulative cost breakdown text box
+    ax8 = fig.add_subplot(gs[3, 2])
+    ax8.set_facecolor(PANEL)
+    for sp in ax8.spines.values(): sp.set_edgecolor(BORDER)
+    ax8.axis("off")
+    lines = [
+        f"{'COST BREAKDOWN':^30}",
+        f"{'─'*30}",
+        f"  Total Trades   : {stats['num_trades']:>10,}",
+        f"  Win Rate       : {stats['winrate']:>9.2f}%",
+        f"  Profit Factor  : {stats['profit_factor']:>10.4f}",
+        f"  Calmar Ratio   : {stats['calmar']:>10.4f}",
+        f"  Underwater     : {stats['underwater_pct']:>9.2f}%",
+        f"  Avg Net PnL    : {stats['avg_net_pnl_pct']:>+9.5f}%",
+        f"{'─'*30}",
+        f"  Fees (0.075%×2): est.",
+        f"  Slippage Cost  : {stats['total_slippage_cost']:>9.5f}",
+        f"  Funding Cost   : {stats['total_funding_cost']:>9.5f}",
+    ]
+    ax8.text(0.05, 0.95, "\n".join(lines), transform=ax8.transAxes,
+             color="white", fontsize=8, verticalalignment="top",
+             fontfamily="monospace")
+
+    os.makedirs(save_dir, exist_ok=True)
+    out = os.path.join(save_dir, f"king_backtest_{symbol}_{interval}.png")
+    plt.savefig(out, dpi=150, bbox_inches="tight", facecolor=BG)
+    plt.close()
+    logging.info(f"📈 Dashboard saved → {out}")
+    return out
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+def run_king_backtest(symbol, interval, tp, sl, conf_min):
+    logging.info(f"👑 Running ULTIMATE STRESS TEST for {symbol} [{interval}]")
+    logging.info(f"   TP={tp*100:.1f}%  SL={sl*100:.1f}%  ConfMin={conf_min:.2f}  "
+                 f"Fee={FEE*100:.4f}%  Slippage=vol×{SLIPPAGE_VOL_MULT}  "
+                 f"Kelly={KELLY_FRACTION}  CircuitBreaker={MAX_CONSEC_LOSSES}SL→{PAUSE_CANDLES}pause")
+
+    pred_df  = load_king_predictions(symbol, interval)
+    price_df = load_prices(symbol, interval)
+    stats    = simulate(price_df, pred_df, tp=tp, sl=sl, conf_min=conf_min)
+
+    print("\n" + "═" * 64)
+    print(f"  👑 KING ULTIMATE STRESS TEST — {symbol} {interval}")
+    print("═" * 64)
+    print(f"  Final Balance    : ${stats['final_balance']:>14,.2f}")
+    print(f"  Total Return     : {stats['return_pct']:>+13.3f}%")
+    print(f"  Total Trades     : {stats['num_trades']:>14,}")
+    print(f"  Win Rate         : {stats['winrate']:>13.2f}%")
+    print(f"  Max Drawdown     : {stats['max_drawdown_pct']:>13.3f}%")
+    print(f"  Sharpe Ratio     : {stats['sharpe']:>13.4f}")
+    print(f"  Sortino Ratio    : {stats['sortino']:>13.4f}")
+    print(f"  Profit Factor    : {stats['profit_factor']:>13.4f}")
+    print(f"  Calmar Ratio     : {stats['calmar']:>13.4f}")
+    print(f"  Underwater Time  : {stats['underwater_pct']:>13.2f}%")
+    print(f"  Avg Net PnL/Trade: {stats['avg_net_pnl_pct']:>+13.5f}%")
+    print(f"  TP Exits         : {stats['tp_exits']:>14,}")
+    print(f"  SL Exits         : {stats['sl_exits']:>14,}")
+    print(f"  Hold Exp Exits   : {stats['hold_exp_exits']:>14,}")
+    print(f"  Total Slippage   : {stats['total_slippage_cost']:>13.5f}")
+    print(f"  Total Funding    : {stats['total_funding_cost']:>13.5f}")
+    print("═" * 64 + "\n")
+
+    report_dir = "reporting"
+    os.makedirs(report_dir, exist_ok=True)
+    summary = {k: v for k, v in stats.items() if k not in ("equity_curve", "returns_list", "trade_log")}
+    summary.update({"symbol": symbol, "interval": interval, "tp": tp, "sl": sl, "conf_min": conf_min})
+    pd.DataFrame([summary]).to_csv(
+        os.path.join(report_dir, f"king_backtest_{symbol}_{interval}.csv"), index=False)
+    if not stats["trade_log"].empty:
+        stats["trade_log"].to_csv(
+            os.path.join(report_dir, f"king_trade_log_{symbol}_{interval}.csv"), index=False)
+    plot_dashboard(stats, symbol, interval, report_dir, tp, sl, conf_min)
+    return stats
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="👑 King Meta Ultimate Stress Test Backtest")
+    parser.add_argument("--symbols",  nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--interval", type=str,   default="15m")
+    parser.add_argument("--tp",       type=float, default=TAKE_PROFIT)
+    parser.add_argument("--sl",       type=float, default=STOP_LOSS)
+    parser.add_argument("--conf-min", type=float, default=CONFIDENCE_MIN)
+    args = parser.parse_args()
+    for sym in args.symbols:
+        run_king_backtest(sym, args.interval, args.tp, args.sl, args.conf_min)

@@ -1,0 +1,28 @@
+regimes:
+  bull:
+    strategy: trend_following
+    weights: { ml: 0.4, rl: 0.6 }
+    tp: 1.0
+    sl: 0.6
+    scale: 1.0
+
+  bear:
+    strategy: mean_reversion
+    weights: { ml: 0.6, rl: 0.4 }
+    tp: 0.5
+    sl: 0.4
+    scale: 0.7
+
+  volatile:
+    strategy: high_volatility_scalping
+    weights: { ml: 0.3, rl: 0.7 }
+    tp: 0.6
+    sl: 0.8
+    scale: 0.5
+
+  sideways:
+    strategy: do_nothing
+    weights: { ml: 0.0, rl: 0.0 }
+    tp: 0.0
+    sl: 0.0
+    scale: 0.0

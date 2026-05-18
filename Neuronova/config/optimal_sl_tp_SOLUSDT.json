@@ -1,0 +1,8 @@
+{
+    "symbol": "SOLUSDT",
+    "use_dynamic": true,
+    "tp": 3.0,
+    "sl": 4.0,
+    "expected_return_pct": 67271.31,
+    "sharpe": 108.4952
+}

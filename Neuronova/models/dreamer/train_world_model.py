@@ -1,0 +1,141 @@
+# === train_world_model.py ===
+import os
+import sys
+import yaml
+import torch
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+from torch.utils.data import DataLoader, TensorDataset
+import torch.nn.functional as F
+
+# === Path Setup ===
+ROOT = "Neuronova"
+sys.path.append(os.path.abspath(ROOT))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+os.chdir(r"C:\Users\Prateek Mukherjee\Veyronyx")
+
+# === Imports ===
+from models.world_model import WorldModel
+from models.ssl_encoder import SSLTransformerEncoder
+from utils.logger import logger as _log
+from utils.io_utils import load_csv_data
+
+# === Load Config ===
+CONFIG_PATH = os.path.join(ROOT, "config", "dreamer_config.yaml")
+with open(CONFIG_PATH, "r") as f:
+    config = yaml.safe_load(f)
+
+# === Hyperparameters ===
+USE_SSL_ENCODER = config["encoder"]["use_ssl_encoder"]
+ENCODER_BASE_PATH = os.path.join(ROOT, config["encoder"]["path"])
+RAW_INPUT_DIM = config["encoder"]["input_dim"]
+ENCODED_DIM = config["encoder"]["output_dim"]
+LATENT_DIM = config["world_model"]["latent_dim"]
+HIDDEN_DIM = config["world_model"]["hidden_dim"]
+BATCH_SIZE = config["world_model"]["batch_size"]
+EPOCHS = config["world_model"]["epochs"]
+LEARNING_RATE = config["world_model"]["lr"]
+SYMBOLS = config["world_model"]["symbols"]
+DATA_PATH = os.path.join(ROOT, "data")
+OUTPUT_DIR = config["world_model"]["path"]
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# === Train World Model Per Symbol-TF ===
+def train_world_model_for(symbol: str, timeframe: str):
+    _log.info(f"🌍 Training world model for {symbol}-{timeframe}")
+
+    # === Load CSV ===
+    csv_path = os.path.join(DATA_PATH, f"{symbol}/{timeframe}/indicators_mtf.csv")
+    try:
+        df = load_csv_data(csv_path)
+    except Exception as e:
+        _log.debug(f"[SKIP] Failed to load CSV: {csv_path} | {e}")
+        return
+
+    if df.empty or df.shape[0] < 2:
+        _log.debug(f"[SKIP] Not enough rows in data: {csv_path}")
+        return
+
+    df = df.select_dtypes(include=[np.number]).dropna()
+    original_dim = df.shape[1]
+
+    if original_dim > RAW_INPUT_DIM:
+        df = df.iloc[:, :RAW_INPUT_DIM]
+    elif original_dim < RAW_INPUT_DIM:
+        _log.debug(f"[SKIP] Feature mismatch: expected {RAW_INPUT_DIM}, got {original_dim}")
+        return
+
+    obs = torch.tensor(df.values, dtype=torch.float32)
+
+    # === Apply SSL Encoder (if enabled) ===
+    if USE_SSL_ENCODER:
+        encoder_filename = f"{symbol}_{timeframe}_encoder.pth"
+        encoder_path = os.path.normpath(os.path.join(ENCODER_BASE_PATH, encoder_filename))
+
+        if not os.path.isfile(encoder_path):
+            _log.debug(f"[SKIP] Encoder not found: {encoder_path}")
+            return
+
+        encoder = SSLTransformerEncoder(input_dim=RAW_INPUT_DIM, latent_dim=ENCODED_DIM).to("cpu")
+
+        try:
+            encoder.load_state_dict(torch.load(encoder_path, map_location="cpu", weights_only=True))
+        except Exception as e:
+            _log.debug(f"[SKIP] Encoder load error: {e}")
+            return
+
+        encoder.eval()
+        with torch.no_grad():
+            obs_cpu = obs.unsqueeze(1).to("cpu")     # [B, 1, 232]
+            encoded = encoder(obs_cpu).squeeze(1)    # [B, 22]
+            obs = encoded.to(DEVICE)
+
+    if obs.shape[1] != ENCODED_DIM:
+        _log.debug(f"[SKIP] Encoded shape mismatch: got {obs.shape[1]}, expected {ENCODED_DIM}")
+        return
+
+    # === Build World Model ===
+    world_model = WorldModel(
+        input_dim=ENCODED_DIM,
+        latent_dim=LATENT_DIM,
+        hidden_dim=HIDDEN_DIM
+    ).to(DEVICE)
+
+    optimizer = torch.optim.Adam(world_model.parameters(), lr=LEARNING_RATE)
+
+    x = obs[:-1]
+    y = obs[1:]
+    dataset = TensorDataset(x, y)
+    loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+
+    for epoch in range(EPOCHS):
+        total_loss = 0.0
+        for x_batch, y_batch in loader:
+            latent = world_model.encode(x_batch)
+            dummy_action = torch.zeros((latent.shape[0], 1), device=DEVICE)
+            next_latent = world_model.transition(latent, dummy_action)
+            decoded = world_model.decode(next_latent)
+
+            loss = F.mse_loss(decoded, y_batch)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+
+        _log.info(f"🧠 {symbol}-{timeframe} | Epoch {epoch+1}/{EPOCHS} | Loss: {total_loss:.4f}")
+
+    # === Save Trained Model ===
+    model_filename = f"{symbol}_{timeframe}_world_model.pth"
+    model_path = os.path.join("Neuronova", OUTPUT_DIR, model_filename)
+    torch.save(world_model.state_dict(), model_path)
+    _log.success(f"✅ World model saved: {model_path}")
+
+# === Entry Point ===
+if __name__ == "__main__":
+    for entry in SYMBOLS:
+        symbol = entry["symbol"]
+        timeframe = entry["timeframe"]
+        train_world_model_for(symbol, timeframe)

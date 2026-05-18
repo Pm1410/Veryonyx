@@ -1,0 +1,19 @@
+{
+    "id": "dreamer_000005",
+    "type": "dreamer",
+    "path": "Neuronova\\models_trained\\dreamer_000005",
+    "status": "active",
+    "score": 43.8159,
+    "created": "2025-08-07T12:10:34",
+    "parent": "dreamer_000005",
+    "mutation": "lr+epochs+hidden_size",
+    "mutations": [
+        "lr",
+        "epochs",
+        "hidden_size"
+    ],
+    "generation": 1,
+    "parent_id": "dreamer_000005",
+    "speciation": "base",
+    "warm_start": true
+}

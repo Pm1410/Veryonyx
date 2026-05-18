@@ -1,0 +1,41 @@
+default:
+  market_reward:
+    weight: 1.0
+
+  hold_penalty:
+    value: -0.001
+    active: true
+
+  tp_bonus:
+    value: 0.02
+    active: true
+
+  sl_penalty:
+    value: -0.02
+    active: true
+
+  regime_weighting:
+    active: true
+    chop_weight: 0.5
+    trend_weight: 1.5
+    threshold: 0.01
+    lookback: 20
+
+  confidence_scaling:
+    active: true
+    base_confidence: 0.1
+    uncertainty_factor: 10.0
+
+  whale_scaling:
+    active: true
+    buy_boost: 1.2
+    sell_penalty: 0.8
+
+  sl_tp_label_boost:
+    active: true
+    tp_label_reward: 0.01
+    sl_label_penalty: -0.01
+
+  normalize:
+    active: true
+    method: zscore

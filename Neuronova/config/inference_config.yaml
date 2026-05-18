@@ -1,0 +1,48 @@
+# === General Settings ===
+symbol: "BTCUSDT"
+interval: "15m"
+refresh_seconds: 60       # Frequency of inference (used in merge_realtime_inference.py)
+
+# === Model Paths ===
+model_paths:
+  meta_model: "Neuronova/models/meta/meta_model.pkl"
+  tp_model: "Neuronova/models/tp_sl/tp_model.pkl"
+  sl_model: "Neuronova/models/tp_sl/sl_model.pkl"
+  scaler: "Neuronova/models/meta/scaler.pkl"
+
+# === Data Paths ===
+data_paths:
+  live_features: "Neuronova/data/processed/{symbol}_{interval}_features.csv"
+  realtime_output: "Neuronova/reporting/last_realtime_signal.csv"
+
+# === Hybrid Sizing Weights ===
+sizing_weights:
+  confidence: 0.4
+  volatility: 0.3
+  rr_ratio: 0.3
+
+# === Volatility Settings ===
+volatility:
+  method: "percent"
+  window: 20
+  low_thresh: 0.01
+  high_thresh: 0.05
+
+# === Confidence Range ===
+confidence_range:
+  min: 0.33
+  max: 0.9
+
+# === RR Settings ===
+rr_bounds:
+  min_rr: 1.0
+  max_rr: 5.0
+
+# === Final Size Range ===
+position_size_range:
+  min: 0.1
+  max: 1.0
+
+# === Optional Future Hooks ===
+trend_filter: false        # Enable if using trend-momentum multiplier
+telegram_bot: false        # Enable if sending to Telegram

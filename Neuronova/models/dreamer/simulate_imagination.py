@@ -1,0 +1,172 @@
+# === simulate_imagination.py ===
+import os
+import sys
+import yaml
+import torch
+import numpy as np
+import pandas as pd
+from tqdm import tqdm
+
+# === Path Setup ===
+os.chdir(r"C:\Users\Prateek Mukherjee\Veyronyx")
+ROOT = "Neuronova"
+sys.path.append(os.path.abspath(ROOT))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+# === Imports ===
+from models.world_model import WorldModel
+from models.dreamer.dreamer_ppo import DreamerPPOPolicy
+from models.ssl_encoder import load_ssl_encoder
+from utils.io_utils import load_csv_data, save_csv_data
+from utils.logger import logger as _log
+
+# === Load Config ===
+CONFIG_PATH = os.path.join(ROOT, "config", "dreamer_config.yaml")
+with open(CONFIG_PATH, "r") as f:
+    config = yaml.safe_load(f)
+
+# === Constants & Hyperparams ===
+USE_SSL_ENCODER = config.get("encoder", {}).get("use_ssl_encoder", False)
+RAW_INPUT_DIM = config.get("encoder", {}).get("input_dim", 232)
+ENCODED_DIM = config.get("encoder", {}).get("output_dim", 22)
+LATENT_DIM = config.get("world_model", {}).get("latent_dim", 32)
+HIDDEN_DIM = config.get("world_model", {}).get("hidden_dim", 128)
+IMAGINE_HORIZON = config.get("imagination", {}).get("horizon", 10)
+ROLLS_PER_SYMBOL = config.get("imagination", {}).get("rollouts_per_symbol", 128)
+SYMBOLS = config.get("ppo", {}).get("symbols", ["BTCUSDT"])
+DEFAULT_TIMEFRAME = "15m"
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# === Paths ===
+ENCODER_BASE_PATH = os.path.join(ROOT, "models", "trained", "ssl")
+WORLD_MODEL_DIR = os.path.join(ROOT, config["world_model"].get("path", ""))
+PPO_POLICY_PATH = os.path.join(ROOT, config["ppo"].get("policy_path", ""))
+REAL_CSV_DIR = os.path.join(ROOT, "data")
+OUTPUT_DIR = os.path.join(ROOT, "data")
+
+# === Determine PPO input size ===
+ppo_input_dim = LATENT_DIM  # Always use world model latent as PPO input
+ppo_action_dim = 3 if config.get("ppo", {}).get("discrete_actions", True) else 1
+
+# === Load/Create PPO Policy ===
+ppo_policy = DreamerPPOPolicy(obs_dim=ppo_input_dim, action_dim=ppo_action_dim).to(DEVICE)
+
+if PPO_POLICY_PATH and os.path.exists(PPO_POLICY_PATH):
+    try:
+        raw_state = torch.load(PPO_POLICY_PATH, map_location=DEVICE)
+        try:
+            ppo_policy.load_state_dict(raw_state)
+            _log.success("✅ PPO policy loaded successfully.")
+        except RuntimeError:
+            _log.warning("⚠️ PPO policy mismatch. Attempting key remap...")
+            remapped = {k.replace("policy_net", "net"): v for k, v in raw_state.items()}
+            ppo_policy.load_state_dict(remapped)
+            _log.success("✅ PPO policy loaded after key remap.")
+    except Exception as e:
+        _log.warning(f"⚠️ Failed to load PPO policy: {e}. Proceeding with new policy.")
+else:
+    _log.warning(f"⚠️ PPO policy not found at: {PPO_POLICY_PATH}. Proceeding with untrained PPO policy.")
+
+ppo_policy.eval()
+_log.info("🤖 PPO policy ready.")
+
+# === Imagination Function ===
+def generate_imagined_data(symbol: str, timeframe: str):
+    input_csv = os.path.join(REAL_CSV_DIR, symbol, timeframe, "indicators_mtf.csv")
+    output_csv = os.path.join(OUTPUT_DIR, symbol, timeframe, "imagined_latents.csv")
+    os.makedirs(os.path.dirname(output_csv), exist_ok=True)
+
+    if not os.path.exists(input_csv):
+        _log.error(f"❌ Missing input file: {input_csv}")
+        return
+
+    df = load_csv_data(input_csv).select_dtypes(include=[np.number]).dropna()
+
+    # Adjust dimensions
+    current_dim = df.shape[1]
+    if current_dim > RAW_INPUT_DIM:
+        _log.warning(f"⚠️ Trimming input features from {current_dim} to {RAW_INPUT_DIM}")
+        df = df.iloc[:, :RAW_INPUT_DIM]
+    elif current_dim < RAW_INPUT_DIM:
+        _log.warning(f"⚠️ Padding input features from {current_dim} to {RAW_INPUT_DIM}")
+        for i in range(RAW_INPUT_DIM - current_dim):
+            df[f"_pad_{i}"] = 0.0
+
+    obs_data = df.values.astype(np.float32)[-ROLLS_PER_SYMBOL:]
+
+    # === Load SSL Encoder ===
+    encoder = None
+    if USE_SSL_ENCODER:
+        encoder_path = os.path.join(ENCODER_BASE_PATH, f"{symbol}_{timeframe}_encoder.pth")
+        if not os.path.exists(encoder_path):
+            _log.error(f"❌ SSL Encoder checkpoint not found: {encoder_path}")
+            return
+        try:
+            encoder = load_ssl_encoder(
+                encoder_path,
+                input_dim=RAW_INPUT_DIM,
+                model_dim=config["encoder"]["model_dim"],
+                nhead=config["encoder"]["nhead"],
+                num_layers=config["encoder"]["num_layers"],
+                latent_dim=ENCODED_DIM,
+                device=DEVICE
+            )
+            _log.info(f"🔗 SSL Encoder loaded: {encoder_path}")
+        except Exception as e:
+            _log.error(f"❌ Failed to load SSL Encoder: {e}")
+            return
+
+    # === Load World Model ===
+    wm_path = os.path.join(WORLD_MODEL_DIR, f"{symbol}_{timeframe}_world_model.pth")
+    if not os.path.exists(wm_path):
+        _log.error(f"❌ World Model missing: {wm_path}")
+        return
+
+    world_model = WorldModel(input_dim=ENCODED_DIM, latent_dim=LATENT_DIM, hidden_dim=HIDDEN_DIM).to(DEVICE)
+    world_model.load_state_dict(torch.load(wm_path, map_location=DEVICE))
+    world_model.eval()
+    _log.info(f"🌍 Loaded World Model for {symbol}-{timeframe}")
+
+    # === Latent Rollouts ===
+    imagined_data = []
+    for obs in tqdm(obs_data, desc=f"🌌 Imagining {symbol}-{timeframe}", disable=not sys.stdout.isatty()):
+        obs_tensor = torch.tensor(obs, dtype=torch.float32).unsqueeze(0).to(DEVICE)
+        if USE_SSL_ENCODER:
+            obs_tensor = obs_tensor.unsqueeze(1)
+            with torch.no_grad():
+                encoded = encoder(obs_tensor).squeeze(1)
+        else:
+            encoded = obs_tensor
+
+        with torch.no_grad():
+            latent = world_model.encode(encoded)
+            if isinstance(latent, tuple): latent = latent[0]
+
+        for _ in range(IMAGINE_HORIZON):
+            with torch.no_grad():
+                latent_input = latent[0] if isinstance(latent, tuple) else latent
+                action, _, confidence = ppo_policy.sample_action(latent_input)
+                latent = world_model.transition(latent_input, action)
+                if isinstance(latent, tuple): latent = latent[0]
+                decoded = world_model.decode(latent)
+                if isinstance(decoded, tuple): decoded = decoded[0]
+            decoded_np = decoded.squeeze(0).cpu().numpy()                       # Move decoded to CPU before numpy
+            confidence_np = confidence.cpu().item() if isinstance(confidence, torch.Tensor) else confidence
+            imagined_data.append(np.append(decoded_np, confidence_np))
+
+
+    columns = [f"feature_{i}" for i in range(decoded.shape[-1])]
+    columns.append("confidence")
+    imagined_df = pd.DataFrame(imagined_data, columns=columns)
+    save_csv_data(imagined_df, output_csv)
+    _log.success(f"✅ Imagined {symbol}-{timeframe} → {output_csv}")
+
+
+# === CLI Entrypoint ===
+if __name__ == "__main__":
+    for symbol in SYMBOLS:
+        sym, tf = (symbol["symbol"], symbol.get("timeframe", DEFAULT_TIMEFRAME)) if isinstance(symbol, dict) else (symbol, DEFAULT_TIMEFRAME)
+        try:
+            generate_imagined_data(sym, tf)
+        except Exception as e:
+            _log.error(f"❌ Imagination failed for {sym}-{tf}: {e}")

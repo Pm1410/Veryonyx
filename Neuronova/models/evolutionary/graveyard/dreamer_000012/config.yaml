@@ -1,0 +1,66 @@
+agent_id: dreamer_000012
+agent_path: Neuronova\models_trained\dreamer_000012
+agent_type: dreamer
+data:
+  symbol_timeframes:
+    BTCUSDT:
+    - 15m
+encoder:
+  input_dim: 232
+  model_dim: 64
+  nhead: 4
+  num_layers: 2
+  output_dim: 22
+  paths:
+    BTCUSDT:
+      15m: Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth
+  sequence_len: 30
+  use_ssl_encoder: true
+env:
+  fee: 0.001
+  hold_penalty: -0.000859
+  initial_balance: 1000.0
+  observation_dim: 22
+  sl_pct: 0.0055
+  slippage: 0.001
+  tp_pct: 0.0111
+  use_ssl_encoder: true
+epochs: 123
+eval:
+  episodes: 10
+  max_steps: 5000
+gamma: 0.97721
+hidden_size: 79
+lr: 0.000262
+path: Neuronova\models_trained\dreamer_000012
+paths:
+  eval: Neuronova\models_trained\dreamer_000012\eval_results.csv
+  imagined_data: Neuronova/data
+  imagined_data_per_symbol:
+    BTCUSDT:
+      15m: Neuronova/data/BTCUSDT/15m/imagined_latents.csv
+  logs: models_trained/logs
+  model: Neuronova\models_trained\dreamer_000012\dreamer_model.pth
+  model_dir: models_trained/dreamer_000007
+  ppo_policy: Neuronova\models_trained\dreamer_000012\ppo_policy.pth
+  ppo_value: Neuronova\models_trained\dreamer_000012\ppo_value.pth
+  real_data: Neuronova/data
+ppo:
+  batch_size: 64
+  epochs: 100
+  lr: 0.000192
+  policy_path: Neuronova/models_trained/dreamer_000007/ppo_policy.pth
+  symbols:
+  - BTCUSDT
+  value_path: Neuronova/models_trained/dreamer_000007/ppo_value.pth
+regime_weighting: true
+reward_shaper:
+  alpha: 1.48
+  beta: 0.041
+  entropy_type: abs
+  gamma: 0.71
+  introspect: false
+  use_custom_metric: true
+  use_entropy_bonus: true
+  use_latent_norm: true
+reward_shaping: tp_sl

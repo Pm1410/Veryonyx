@@ -1,0 +1,253 @@
+# === models/evolutionary/seed_agent_generator.py ===
+import os
+import json
+import yaml
+import random
+from copy import deepcopy
+from datetime import datetime
+import sys
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from utils.logger import info
+
+# === Set working directory ===
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+os.chdir(PROJECT_ROOT)
+
+# === Constants ===
+NUM_AGENTS = 15
+AGENT_TYPE = "dreamer"
+BASE_DIR = "Neuronova/models_trained"
+DATA_SUBDIR = os.path.join("Neuronova", "data")
+SSL_SUBDIR = os.path.join("Neuronova", "models", "trained", "ssl")
+LOGS_SUBDIR = os.path.join(BASE_DIR, "logs")
+REGISTRY_PATH = "models/evolutionary/model_registry.json"
+
+DEFAULT_SYMBOL_TIMEFRAMES = {
+    "BTCUSDT": ["15m"],
+    "ETHUSDT": ["15m"],
+    "SOLUSDT": ["15m"],
+}
+
+def generate_fresh_config(agent_id):
+    """
+    Create a fresh clean config dict for new or replaced agents
+    with consistent structure like your working agent (e.g. dreamer_000007)
+    """
+    use_ssl = random.choice([True])
+
+    env_config = {
+        "initial_balance": 1000.0,
+        "slippage": 0.001,
+        "fee": 0.001,
+        "hold_penalty": round(random.uniform(-0.002, -0.0005), 6),
+        "tp_pct": round(random.uniform(0.008, 0.015), 4),
+        "sl_pct": round(random.uniform(0.003, 0.006),4),
+        "use_ssl_encoder": use_ssl,
+        "observation_dim": 22 if use_ssl else 232
+    }
+
+    reward_shaper_config = {
+        "alpha": round(random.uniform(1.0, 1.5), 2),
+        "beta": round(random.uniform(0.01, 0.05), 3),
+        "gamma": round(random.uniform(0.6, 0.95), 2),
+        "entropy_type": random.choice(["squared", "abs"]),
+        "introspect": False,
+        "use_custom_metric": True,
+        "use_entropy_bonus": True,
+        "use_latent_norm": True
+    }
+
+    imagined_data_paths = {}
+    encoder_paths = {}
+
+    for symbol, tfs in DEFAULT_SYMBOL_TIMEFRAMES.items():
+        imagined_data_paths[symbol] = {}
+        if use_ssl:
+            encoder_paths[symbol] = {}
+        for tf in tfs:
+            latent_path = f"{DATA_SUBDIR}/{symbol}/{tf}/imagined_latents.csv"
+            imagined_data_paths[symbol][tf] = latent_path.replace("\\", "/")
+            if use_ssl:
+                encoder_path = f"{SSL_SUBDIR}/{symbol}_{tf}_encoder.pth"
+                encoder_paths[symbol][tf] = encoder_path.replace("\\", "/")
+
+    agent_path = f"{BASE_DIR}/{agent_id}".replace("\\", "/")
+
+    config = {
+        "agent_id": agent_id,
+        "agent_path": agent_path,
+        "agent_type": AGENT_TYPE,
+        "epochs": random.choice([80, 100, 120]),
+        "lr": round(random.uniform(0.00012, 0.00035), 6),
+        "gamma": round(random.uniform(0.96, 0.995), 3),
+        "hidden_size": random.choice([128, 256, 320]),
+        "reward_shaping": random.choice(["tp_sl", "macro", "composite"]),
+        "regime_weighting": True,
+        "reward_shaper": reward_shaper_config,
+        "data": {
+            "symbol_timeframes": DEFAULT_SYMBOL_TIMEFRAMES
+        },
+        "env": env_config,
+        "ppo": {
+            "batch_size": random.choice([64, 96, 128]),
+            "epochs": random.choice([60, 80, 100]),
+            "lr": round(random.uniform(0.00015, 0.00035), 6),
+            "symbols": list(DEFAULT_SYMBOL_TIMEFRAMES.keys()),
+            "policy_path": f"Neuronova/{agent_path}/ppo_policy.pth",
+            "value_path": f"Neuronova/{agent_path}/ppo_value.pth"
+        },
+        "paths": {
+            "real_data": DATA_SUBDIR.replace("\\", "/"),
+            "imagined_data": DATA_SUBDIR.replace("\\", "/"),
+            "imagined_data_per_symbol": imagined_data_paths,
+            "logs": LOGS_SUBDIR.replace("\\", "/"),
+            "eval": f"{agent_path}/eval_rewards.csv",
+            "model_dir": agent_path,
+            "model": f"{agent_path}/dreamer_model.pth",
+            "ppo_policy": f"{agent_path}/ppo_policy.pth",
+            "ppo_value": f"{agent_path}/ppo_value.pth"
+        },
+        "eval": {
+            "max_steps": 1000,
+            "episodes": 10
+        }
+    }
+
+    if use_ssl:
+        config["encoder"] = {
+            "use_ssl_encoder": True,
+            "input_dim": 232,
+            "output_dim": 22,
+            "sequence_len": 30,
+            "model_dim": 64,
+            "nhead": 4,
+            "num_layers": 2,
+            "paths": encoder_paths
+        }
+
+    return config
+
+def generate_mutated_config(parent, mutation_prob=0.3, intensity="medium", speciation_tag="base"):
+    """
+    Create a mutated config based on parent config but preserving structure,
+    mutating specific params and fixing paths for imagined data and encoder.
+    """
+    parent_path = os.path.join(BASE_DIR, parent["id"])
+    parent_config_path = os.path.join(parent_path, "config.yaml")
+    if not os.path.exists(parent_config_path):
+        raise FileNotFoundError(f"Parent config not found: {parent_config_path}")
+
+    with open(parent_config_path, "r") as f:
+        config = yaml.safe_load(f)
+
+    new_config = deepcopy(config)
+
+    def mutate_param(key, value, scale=1.0, method="scale", bounds=None):
+        import numpy as np
+        if method == "scale":
+            new_val = value * np.random.uniform(1 - scale, 1 + scale)
+        elif method == "offset":
+            new_val = value + np.random.uniform(-scale, scale)
+        else:
+            new_val = value
+        if bounds:
+            new_val = max(bounds[0], min(bounds[1], new_val))
+        return round(new_val, 6) if isinstance(value, float) else int(new_val)
+
+    # Intensity mapping for scale
+    scales = {"high": 0.4, "medium": 0.2, "low": 0.05}
+    scale = scales.get(intensity, 0.2)
+
+    param_space = {
+        "lr": {"scale": scale, "method": "scale", "bounds": (1e-5, 1e-2)},
+        "epochs": {"scale": 10, "method": "offset", "bounds": (10, 200)},
+        "hidden_size": {"scale": 64, "method": "offset", "bounds": (32, 1024)},
+        "gamma": {"scale": 0.01, "method": "offset", "bounds": (0.90, 0.999)}
+    }
+
+    mutation_log = {}
+
+    for param, settings in param_space.items():
+        if param in new_config and random.random() < mutation_prob:
+            old_val = new_config[param]
+            new_val = mutate_param(param, old_val, **settings)
+            new_config[param] = new_val
+            mutation_log[param] = (old_val, new_val)
+            info(f"🔧 {param} mutated: {old_val} → {new_val}")
+
+    # Patch imagined_data_per_symbol paths consistently
+    symbol_timeframes = new_config.get("data", {}).get("symbol_timeframes", {})
+    new_config.setdefault("paths", {})
+    new_config["paths"].setdefault("imagined_data_per_symbol", {})
+    for symbol, tfs in symbol_timeframes.items():
+        new_config["paths"]["imagined_data_per_symbol"].setdefault(symbol, {})
+        for tf in tfs:
+            new_config["paths"]["imagined_data_per_symbol"][symbol][tf] = (
+                f"{DATA_SUBDIR}/{symbol}/{tf}/imagined_latents.csv"
+            )
+
+    # If encoder used, patch encoder paths
+    if new_config.get("encoder", {}).get("use_ssl_encoder", False):
+        encoder_paths = {}
+        for symbol, tfs in symbol_timeframes.items():
+            encoder_paths[symbol] = {}
+            for tf in tfs:
+                encoder_paths[symbol][tf] = f"{SSL_SUBDIR}/{symbol}_{tf}_encoder.pth"
+        new_config.setdefault("encoder", {})
+        new_config["encoder"]["paths"] = encoder_paths
+
+    return new_config
+
+
+# === Meta Generator ===
+def make_meta(agent_id):
+    return {
+        "id": agent_id,
+        "type": AGENT_TYPE,
+        "status": "pending",
+        "created": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "path": f"{BASE_DIR}/{agent_id}".replace("\\", "/")
+    }
+
+# === Seed agent creator (uses same generator) ===
+def create_seed_agents():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(DATA_SUBDIR, exist_ok=True)
+    os.makedirs(SSL_SUBDIR, exist_ok=True)
+    os.makedirs(LOGS_SUBDIR, exist_ok=True)
+
+    registry = {}
+
+    for i in range(1, NUM_AGENTS + 1):
+        agent_id = f"{AGENT_TYPE}_{i:06d}"
+        agent_path = os.path.join(BASE_DIR, agent_id).replace("\\", "/")
+        os.makedirs(agent_path, exist_ok=True)
+
+        config = generate_fresh_config(agent_id)
+        with open(f"{agent_path}/config.yaml", "w") as f:
+            yaml.dump(config, f)
+
+        meta = make_meta(agent_id)
+        with open(f"{agent_path}/meta.json", "w") as f:
+            json.dump(meta, f, indent=2)
+
+        registry[agent_id] = {
+            "id": agent_id,
+            "type": AGENT_TYPE,
+            "score": 0.0,
+            "status": "active",
+            "path": agent_path,
+            "created": meta["created"]
+        }
+
+        info(f"✅ Seed agent created: {agent_id}")
+
+    os.makedirs(os.path.dirname(REGISTRY_PATH), exist_ok=True)
+    with open(REGISTRY_PATH, "w") as f:
+        json.dump(registry, f, indent=2)
+
+    info(f"🎉 Completed generation of {NUM_AGENTS} seed agents (pending training)")
+
+if __name__ == "__main__":
+    create_seed_agents()

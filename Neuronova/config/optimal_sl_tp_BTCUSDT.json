@@ -1,0 +1,8 @@
+{
+    "symbol": "BTCUSDT",
+    "use_dynamic": true,
+    "tp": 1.5,
+    "sl": 5.0,
+    "expected_return_pct": -2.218,
+    "sharpe": -8.8143
+}
