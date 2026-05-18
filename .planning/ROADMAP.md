@@ -20,5 +20,18 @@
 - Hook the pipeline up to the live execution API via CCXT.
 - Run live paper-trading validation for 30 days.
 
+### Phase 5: Ultimate World Model
+
+**Goal:** Implement the Recurrent State Space Model (RSSM) and Actor-Critic architectures for the Dreamer World Model, dreaming up imagined trade trajectories to optimize sample efficiency.
+**Requirements**:
+- Implement train_world_model.py to train RSSM using deterministic state h_t (128-dim) and stochastic state z_t (32-dim) on local GPU hardware.
+- Implement train_dreamer_agent.py with actor-critic models executing imagined trade rollouts over a 15-step horizon.
+- Interface the World Model with the inference step to simulate the next 5 candles in imagination before execution in real markets.
+**Depends on:** Phase 4
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 5 to break down)
+
 ---
 *Last updated: 2026-05-18 after project initialization*
