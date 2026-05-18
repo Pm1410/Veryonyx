@@ -17,10 +17,10 @@ Achieve >200% annualized returns with <5% max drawdown while running entirely on
 - ✓ **Specialist Council**: 16 forecasters including classical (CatBoost, XGBoost) and deep models (LSTM, TFT, etc).
 - ✓ **Meta-King Commander**: XGBoost mega-ensemble synthesizing all specialist outputs into a consensus probability.
 - ✓ **Backtesting**: Institutional-grade backtest engine validating RL agents and Meta-King predictions.
+- ✓ **Layer 0 Sentiment**: Integrated FinBERT sentiment score using daily backfilled CoinTelegraph headlines — Phase 1
 
 ### Active
 
-- [ ] Complete the FinBERT Sentiment Feature integration in Layer 0.
 - [ ] End-to-end orchestration of the live execution pipeline.
 - [ ] Stabilize cross-thread communication for the Darwin genetic engine.
 
@@ -48,6 +48,8 @@ Achieve >200% annualized returns with <5% max drawdown while running entirely on
 | Local-Only Training | Eliminates recurring cloud compute costs, ensuring pure profit retention. | — Pending |
 | 16-Specialist Ensemble | Diversifies predictions across classical ML, deep learning, and evolutionary algorithms to adapt to any market regime. | ✓ Good |
 | Dreamer RL Integration | Sample-efficient reinforcement learning that trains on imagined rollouts instead of raw market interactions. | — Pending |
+| Sentiment Backfilling | Employed daily historical sentiment score to avoid massive data loss when backward merge_asof aligns features with 15m OHLCV. | ✓ Good |
+| 128D SSL Embeddings | Configured SSL Transformer Encoder latent space dimension to 128 as per Neuronova blueprint. | ✓ Good |
 
 ---
-*Last updated: 2026-05-18 after initialization*
+*Last updated: 2026-05-18 after Phase 1*
