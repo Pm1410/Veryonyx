@@ -2,14 +2,15 @@
 
 import os
 import sys
-import pandas as pd
-from features.indicators import add_technical_indicators
-from features.multi_timeframe_features import rename_columns_with_tf, load_higher_tf_data
 
 # === FORCE PROJECT ROOT ===
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+import pandas as pd
+from features.indicators import add_technical_indicators
+from features.multi_timeframe_features import rename_columns_with_tf, load_higher_tf_data
 
 def generate_232_features_for_symbol(symbol: str, base_timeframe: str = "15m", root: str = os.path.join(PROJECT_ROOT, "data")) -> pd.DataFrame:
     """
@@ -24,6 +25,27 @@ def generate_232_features_for_symbol(symbol: str, base_timeframe: str = "15m", r
 
     df_base = pd.read_parquet(base_path)
     df_base = df_base.sort_values("timestamp").dropna()
+
+    # === [1.5] Load and Merge FinBERT Sentiment score ===
+    sentiment_path = os.path.join(root, "macro", "sentiment_score.csv")
+    if os.path.exists(sentiment_path):
+        try:
+            df_sent = pd.read_csv(sentiment_path)
+            df_sent["timestamp"] = pd.to_datetime(df_sent["timestamp"])
+            # Ensure df_base timestamp is datetime type
+            df_base["timestamp"] = pd.to_datetime(df_base["timestamp"])
+            df_base = pd.merge_asof(
+                df_base.sort_values("timestamp"),
+                df_sent.sort_values("timestamp"),
+                on="timestamp",
+                direction="backward"
+            )
+            # Check if 'value' column was added and rename it
+            if "value" in df_base.columns:
+                df_base = df_base.rename(columns={"value": "sentiment_score"})
+            print(f"🧠 Successfully merged sentiment feature for {symbol}")
+        except Exception as e:
+            print(f"[⚠️] Failed to merge sentiment in MTF: {e}")
 
     # === [2] Load higher TFs ===
     higher_tfs = ["1h", "4h", "1d"]
