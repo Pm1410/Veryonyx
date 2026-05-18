@@ -10,13 +10,17 @@ from torch.utils.data import DataLoader, TensorDataset
 import torch.nn.functional as F
 
 # === Path Setup ===
+# Dynamically resolve PROJECT_ROOT relative to this file
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, "../../.."))
+os.chdir(PROJECT_ROOT)
+
 ROOT = "Neuronova"
 sys.path.append(os.path.abspath(ROOT))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-os.chdir(r"C:\Users\Prateek Mukherjee\Veyronyx")
+sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, "..")))
 
 # === Imports ===
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.ssl_encoder import SSLTransformerEncoder
 from utils.logger import logger as _log
 from utils.io_utils import load_csv_data
@@ -31,8 +35,8 @@ USE_SSL_ENCODER = config["encoder"]["use_ssl_encoder"]
 ENCODER_BASE_PATH = os.path.join(ROOT, config["encoder"]["path"])
 RAW_INPUT_DIM = config["encoder"]["input_dim"]
 ENCODED_DIM = config["encoder"]["output_dim"]
-LATENT_DIM = config["world_model"]["latent_dim"]
-HIDDEN_DIM = config["world_model"]["hidden_dim"]
+LATENT_DIM = 128  # Scaled up to 128D representation alignment (D-02)
+HIDDEN_DIM = 128  # Scaled up to 128D representation alignment (D-02)
 BATCH_SIZE = config["world_model"]["batch_size"]
 EPOCHS = config["world_model"]["epochs"]
 LEARNING_RATE = config["world_model"]["lr"]
@@ -90,7 +94,7 @@ def train_world_model_for(symbol: str, timeframe: str):
         encoder.eval()
         with torch.no_grad():
             obs_cpu = obs.unsqueeze(1).to("cpu")     # [B, 1, 232]
-            encoded = encoder(obs_cpu).squeeze(1)    # [B, 22]
+            encoded = encoder(obs_cpu).squeeze(1)    # [B, 128]
             obs = encoded.to(DEVICE)
 
     if obs.shape[1] != ENCODED_DIM:
@@ -115,7 +119,7 @@ def train_world_model_for(symbol: str, timeframe: str):
         total_loss = 0.0
         for x_batch, y_batch in loader:
             latent = world_model.encode(x_batch)
-            dummy_action = torch.zeros((latent.shape[0], 1), device=DEVICE)
+            dummy_action = torch.zeros((latent.shape[0], 3), device=DEVICE)
             next_latent = world_model.transition(latent, dummy_action)
             decoded = world_model.decode(next_latent)
 
