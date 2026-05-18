@@ -3,18 +3,21 @@ import os
 import sys
 import yaml
 import torch
+import torch.nn.functional as F
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
 # === Path Setup ===
-os.chdir(r"C:\Users\Prateek Mukherjee\Veyronyx")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.normpath(os.path.join(SCRIPT_DIR, "../../.."))
+os.chdir(PROJECT_ROOT)
 ROOT = "Neuronova"
 sys.path.append(os.path.abspath(ROOT))
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(SCRIPT_DIR, "..")))
 
 # === Imports ===
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.dreamer.dreamer_ppo import DreamerPPOPolicy
 from models.ssl_encoder import load_ssl_encoder
 from utils.io_utils import load_csv_data, save_csv_data
@@ -28,9 +31,9 @@ with open(CONFIG_PATH, "r") as f:
 # === Constants & Hyperparams ===
 USE_SSL_ENCODER = config.get("encoder", {}).get("use_ssl_encoder", False)
 RAW_INPUT_DIM = config.get("encoder", {}).get("input_dim", 232)
-ENCODED_DIM = config.get("encoder", {}).get("output_dim", 22)
-LATENT_DIM = config.get("world_model", {}).get("latent_dim", 32)
-HIDDEN_DIM = config.get("world_model", {}).get("hidden_dim", 128)
+ENCODED_DIM = config.get("encoder", {}).get("output_dim", 128)
+LATENT_DIM = 128  # Scaled up to 128D representation alignment (D-02)
+HIDDEN_DIM = 128  # Scaled up to 128D representation alignment (D-02)
 IMAGINE_HORIZON = config.get("imagination", {}).get("horizon", 10)
 ROLLS_PER_SYMBOL = config.get("imagination", {}).get("rollouts_per_symbol", 128)
 SYMBOLS = config.get("ppo", {}).get("symbols", ["BTCUSDT"])
@@ -49,7 +52,7 @@ ppo_input_dim = LATENT_DIM  # Always use world model latent as PPO input
 ppo_action_dim = 3 if config.get("ppo", {}).get("discrete_actions", True) else 1
 
 # === Load/Create PPO Policy ===
-ppo_policy = DreamerPPOPolicy(obs_dim=ppo_input_dim, action_dim=ppo_action_dim).to(DEVICE)
+ppo_policy = DreamerPPOPolicy(obs_dim=ppo_input_dim, action_dim=ppo_action_dim, hidden_dim=128).to(DEVICE)
 
 if PPO_POLICY_PATH and os.path.exists(PPO_POLICY_PATH):
     try:
@@ -146,7 +149,9 @@ def generate_imagined_data(symbol: str, timeframe: str):
             with torch.no_grad():
                 latent_input = latent[0] if isinstance(latent, tuple) else latent
                 action, _, confidence = ppo_policy.sample_action(latent_input)
-                latent = world_model.transition(latent_input, action)
+                # Convert action to a one-hot action of length 3 before transition projection
+                action_one_hot = F.one_hot(action.long(), num_classes=3).float()
+                latent = world_model.transition(latent_input, action_one_hot)
                 if isinstance(latent, tuple): latent = latent[0]
                 decoded = world_model.decode(latent)
                 if isinstance(decoded, tuple): decoded = decoded[0]
@@ -154,13 +159,11 @@ def generate_imagined_data(symbol: str, timeframe: str):
             confidence_np = confidence.cpu().item() if isinstance(confidence, torch.Tensor) else confidence
             imagined_data.append(np.append(decoded_np, confidence_np))
 
-
     columns = [f"feature_{i}" for i in range(decoded.shape[-1])]
     columns.append("confidence")
     imagined_df = pd.DataFrame(imagined_data, columns=columns)
     save_csv_data(imagined_df, output_csv)
     _log.success(f"✅ Imagined {symbol}-{timeframe} → {output_csv}")
-
 
 # === CLI Entrypoint ===
 if __name__ == "__main__":
