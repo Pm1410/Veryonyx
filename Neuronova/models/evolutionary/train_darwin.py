@@ -193,11 +193,12 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     for rank, (aid, score, metrics) in enumerate(elites):
         info(f"🌟 Elite Candidate {rank+1}/5: {aid} (Score: {score:.4f})")
         src_path = os.path.join(MODELS_DIR, aid)
-        dst_path = os.path.join(ELITE_DIR, f"darwin_{rank}")
+        dst_path = os.path.join(ELITE_DIR, symbol, f"darwin_{rank}")
         
         # Copy to elite folder
         if os.path.exists(dst_path):
             shutil.rmtree(dst_path)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
         shutil.copytree(src_path, dst_path)
         info(f"✨ Saved Elite {aid} files to {dst_path}")
         
