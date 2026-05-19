@@ -14,7 +14,7 @@ sys.path.append(os.path.abspath(ROOT))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 # === Imports ===
 from models.ssl_encoder import SSLTransformerEncoder
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.dreamer.dreamer_ppo import DreamerPPOPolicy
 from utils.io_utils import load_csv_data
 from utils.logger import _log

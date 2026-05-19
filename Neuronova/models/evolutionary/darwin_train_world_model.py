@@ -18,7 +18,7 @@ os.chdir(PROJECT_ROOT)
 sys.path.append(os.path.abspath(ROOT))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.ssl_encoder import SSLTransformerEncoder
 from utils.logger import logger as _log
 from utils.io_utils import load_csv_data

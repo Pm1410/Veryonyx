@@ -18,7 +18,7 @@ ROOT = "Neuronova"
 sys.path.append(os.path.abspath(ROOT))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from models.world_model import WorldModel
+from models.agi_adaptation.world_model import WorldModel
 from models.ssl_encoder import SSLTransformerEncoder, FusionEncoder
 from models.dreamer.dreamer_ppo import DreamerPPOPolicy, DreamerValueNet
 from utils.logger import logger as _log
