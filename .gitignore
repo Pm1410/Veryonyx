@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual env
+venv/
+.env
+
+# Data
+Neuronova/data
+Neuronova/predictions
+
+# Logs
+logs/
+*.log
+
+# Models
+*.pkl
+*.h5
+*.pt
+*.pth
+
+# OS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

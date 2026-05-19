@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import datetime
 import sys
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 from utils.logger import info
 
 # === Set working directory ===
@@ -78,7 +78,7 @@ def generate_fresh_config(agent_id):
         "agent_id": agent_id,
         "agent_path": agent_path,
         "agent_type": AGENT_TYPE,
-        "epochs": random.choice([80, 100, 120]),
+        "epochs": random.choice([8, 10, 12]),
         "lr": round(random.uniform(0.00012, 0.00035), 6),
         "gamma": round(random.uniform(0.96, 0.995), 3),
         "hidden_size": random.choice([128, 256, 320]),
@@ -91,7 +91,7 @@ def generate_fresh_config(agent_id):
         "env": env_config,
         "ppo": {
             "batch_size": random.choice([64, 96, 128]),
-            "epochs": random.choice([60, 80, 100]),
+            "epochs": random.choice([8, 10, 12]),
             "lr": round(random.uniform(0.00015, 0.00035), 6),
             "symbols": list(DEFAULT_SYMBOL_TIMEFRAMES.keys()),
             "policy_path": f"Neuronova/{agent_path}/ppo_policy.pth",
@@ -161,7 +161,7 @@ def generate_mutated_config(parent, mutation_prob=0.3, intensity="medium", speci
 
     param_space = {
         "lr": {"scale": scale, "method": "scale", "bounds": (1e-5, 1e-2)},
-        "epochs": {"scale": 10, "method": "offset", "bounds": (10, 200)},
+        "epochs": {"scale": 2, "method": "offset", "bounds": (5, 15)},
         "hidden_size": {"scale": 64, "method": "offset", "bounds": (32, 1024)},
         "gamma": {"scale": 0.01, "method": "offset", "bounds": (0.90, 0.999)}
     }
@@ -175,6 +175,55 @@ def generate_mutated_config(parent, mutation_prob=0.3, intensity="medium", speci
             new_config[param] = new_val
             mutation_log[param] = (old_val, new_val)
             info(f"🔧 {param} mutated: {old_val} → {new_val}")
+
+    # Synchronize PPO parameters with top level
+    if "ppo" in new_config:
+        new_config["ppo"]["epochs"] = new_config["epochs"]
+        new_config["ppo"]["lr"] = new_config["lr"]
+
+    # 🧬 Mutate Reward genes inside reward_shaper
+    if "reward_shaper" in new_config:
+        shaper = new_config["reward_shaper"]
+        if random.random() < mutation_prob:
+            old_val = shaper.get("alpha", 1.2)
+            new_val = mutate_param("alpha", old_val, scale=0.1, method="offset", bounds=(0.5, 3.0))
+            shaper["alpha"] = new_val
+            mutation_log["reward_shaper.alpha"] = (old_val, new_val)
+            info(f"🔧 reward_shaper.alpha mutated: {old_val} → {new_val}")
+        if random.random() < mutation_prob:
+            old_val = shaper.get("beta", 0.03)
+            new_val = mutate_param("beta", old_val, scale=0.01, method="offset", bounds=(0.001, 0.2))
+            shaper["beta"] = new_val
+            mutation_log["reward_shaper.beta"] = (old_val, new_val)
+            info(f"🔧 reward_shaper.beta mutated: {old_val} → {new_val}")
+        if random.random() < mutation_prob:
+            old_val = shaper.get("gamma", 0.8)
+            new_val = mutate_param("gamma", old_val, scale=0.05, method="offset", bounds=(0.1, 1.0))
+            shaper["gamma"] = new_val
+            mutation_log["reward_shaper.gamma"] = (old_val, new_val)
+            info(f"🔧 reward_shaper.gamma mutated: {old_val} → {new_val}")
+
+    # 💰 Mutate Env genes
+    if "env" in new_config:
+        env_c = new_config["env"]
+        if random.random() < mutation_prob:
+            old_val = env_c.get("hold_penalty", -0.001)
+            new_val = mutate_param("hold_penalty", old_val, scale=0.0002, method="offset", bounds=(-0.01, 0.0))
+            env_c["hold_penalty"] = new_val
+            mutation_log["env.hold_penalty"] = (old_val, new_val)
+            info(f"🔧 env.hold_penalty mutated: {old_val} → {new_val}")
+        if random.random() < mutation_prob:
+            old_val = env_c.get("tp_pct", 0.01)
+            new_val = mutate_param("tp_pct", old_val, scale=0.001, method="offset", bounds=(0.005, 0.03))
+            env_c["tp_pct"] = new_val
+            mutation_log["env.tp_pct"] = (old_val, new_val)
+            info(f"🔧 env.tp_pct mutated: {old_val} → {new_val}")
+        if random.random() < mutation_prob:
+            old_val = env_c.get("sl_pct", 0.005)
+            new_val = mutate_param("sl_pct", old_val, scale=0.0005, method="offset", bounds=(0.001, 0.01))
+            env_c["sl_pct"] = new_val
+            mutation_log["env.sl_pct"] = (old_val, new_val)
+            info(f"🔧 env.sl_pct mutated: {old_val} → {new_val}")
 
     # Patch imagined_data_per_symbol paths consistently
     symbol_timeframes = new_config.get("data", {}).get("symbol_timeframes", {})

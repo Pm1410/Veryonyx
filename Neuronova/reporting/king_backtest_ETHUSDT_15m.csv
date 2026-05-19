@@ -1,0 +1,2 @@
+final_balance,return_pct,num_trades,winrate,max_drawdown_pct,sharpe,sortino,profit_factor,calmar,underwater_pct,avg_net_pnl_pct,tp_exits,sl_exits,hold_exp_exits,total_slippage_cost,total_funding_cost,use_dynamic,tp_mult,sl_mult,symbol,interval,tp,sl,conf_min
+7781.64,-22.184,6702,24.11,22.272,-25.3838,-119.8991,0.693,-0.996,99.97,-0.00374,1578,5079,45,4.848,0.2785,False,1.5,2.0,ETHUSDT,15m,0.015,0.005,0.6
