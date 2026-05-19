@@ -23,7 +23,7 @@ from models.evolutionary.evaluate_darwin_agent import evaluate_darwin_agent
 # ✅ Import our unified config generators
 from models.evolutionary.seed_agent_generator import generate_fresh_config, generate_mutated_config
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 os.chdir(PROJECT_ROOT)
 
 # === Config Paths ===
