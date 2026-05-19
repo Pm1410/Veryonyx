@@ -11,7 +11,7 @@ from tqdm import tqdm
 ACTION_MEANING = {0: "SELL", 1: "HOLD", 2: "BUY"}
 
 # Dynamically route to Veyronyx root
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 os.chdir(PROJECT_ROOT)
 
 ROOT = "Neuronova"
@@ -46,10 +46,14 @@ def load_df_dict(symbol_timeframes, base_path="Neuronova/data"):
     for symbol, timeframes in symbol_timeframes.items():
         df_dict[symbol] = {}
         for tf in timeframes:
-            file_path = os.path.join(base_path, f"{symbol}/{tf}/indicators_mtf.csv")
-            if not os.path.exists(file_path):
-                raise FileNotFoundError(f"❌ Missing data file: {file_path}")
-            df = pd.read_csv(file_path)
+            parquet_path = os.path.join(base_path, f"{symbol}/{tf}/indicators_mtf.parquet")
+            csv_path = os.path.join(base_path, f"{symbol}/{tf}/indicators_mtf.csv")
+            if os.path.exists(parquet_path):
+                df = pd.read_parquet(parquet_path)
+            elif os.path.exists(csv_path):
+                df = pd.read_csv(csv_path)
+            else:
+                raise FileNotFoundError(f"❌ Missing data file: {parquet_path} or {csv_path}")
 
             # Convert key price columns safely to float
             price_cols = ['open', 'high', 'low', 'close']
