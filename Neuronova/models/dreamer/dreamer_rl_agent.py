@@ -159,10 +159,10 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
     fusion_path = "Neuronova/models/trained/fusion_encoder_weights.pth"
     if os.path.exists(fusion_path):
         fusion_encoder.load_state_dict(torch.load(fusion_path, map_location=env.device))
-        fusion_encoder.eval()
         _log.info("Loaded pretrained Fusion Encoder weights")
     else:
-        raise FileNotFoundError(f"Fusion Encoder weights not found at {fusion_path}")
+        _log.warning(f"Fusion Encoder weights not found at {fusion_path}. Initializing with random weights.")
+    fusion_encoder.eval()
 
     # Initialize policy and value network (latent dim = 22)
     policy = DreamerPPOPolicy(obs_dim=22, action_dim=3).to(env.device)
