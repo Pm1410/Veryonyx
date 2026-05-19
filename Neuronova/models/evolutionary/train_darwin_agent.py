@@ -10,7 +10,7 @@ from datetime import datetime
 
 # === Path Setup ===
 ROOT = "Neuronova"
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 os.chdir(PROJECT_ROOT)
 sys.path.append(os.path.abspath(ROOT))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
