@@ -28,7 +28,7 @@
 - Implement train_dreamer_agent.py with actor-critic models executing imagined trade rollouts over a 15-step horizon.
 - Interface the World Model with the inference step to simulate the next 5 candles in imagination before execution in real markets.
 **Depends on:** Phase 4
-**Plans:** 0 plans
+**Plans:** 0/1 plans complete
 
 Plans:
 - [x] Refactor RSSM, update dynamic paths, run rollouts, and train offline PPO Actor-Critic (Completed 2026-05-18)
