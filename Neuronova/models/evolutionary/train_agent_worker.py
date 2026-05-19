@@ -21,7 +21,6 @@ os.chdir(ROOT_DIR)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 # === Imports ===
-from models.evolutionary.train_darwin_agent import train_agent
 
 # === Constants ===
 TEMPLATE_CONFIG_PATH = "Neuronova/config/dreamer_config.yaml"

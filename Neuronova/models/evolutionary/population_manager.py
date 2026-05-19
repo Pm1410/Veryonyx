@@ -24,6 +24,7 @@ MIN_SCORE = 0.65
 
 # === Registry Utilities ===
 def load_registry():
+    print(f"DEBUG: cwd = {os.getcwd()}, REGISTRY_PATH = {REGISTRY_PATH}, exists = {os.path.exists(REGISTRY_PATH)}")
     with open(REGISTRY_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
 

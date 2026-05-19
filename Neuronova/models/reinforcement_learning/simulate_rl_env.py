@@ -30,12 +30,11 @@ class MultiTFMultiSymbolEnv(gym.Env):
                 if isinstance(df, pd.DataFrame):
                     if 'confidence' in df.columns:
                         df = df.drop(columns=['confidence'])
-                    arr = df.astype(np.float32).values
-                    self.df_dict[sym][tf] = arr
+                    self.df_dict[sym][tf] = df
                 elif isinstance(df, np.ndarray):
                     if df.shape[1] == 23:
                         df = df[:, :-1]
-                    self.df_dict[sym][tf] = df.astype(np.float32)
+                    self.df_dict[sym][tf] = df
                 else:
                     raise ValueError(f"Unsupported data type for {sym}-{tf}: {type(df)}")
 
@@ -177,14 +176,14 @@ class MultiTFMultiSymbolEnv(gym.Env):
             return 1.0
 
     def _get_observation(self, sym):
-        # 🎯 Already encoded → just grab row from stored np.array
-        obs_parts = []
-        for tf in self.timeframes:
-            arr = self.df_dict[sym][tf]
-            idx = self.current_idx[sym][tf]
-            idx = min(idx, len(arr) - 1)
-            obs_parts.append(arr[idx])
-        return np.concatenate(obs_parts).astype(np.float32)
+        df = self.df_dict[sym][self.timeframes[0]]
+        idx = self.indices.get(sym, 0)
+        return self._get_window_observation(
+            sym,
+            df,
+            idx,
+            self.imagined_df_dict.get(sym, {}).get(self.timeframes[0], None) if self.has_imagination else None
+        )
     def step(self, action):
         self.current_step += 1
         self.done = False

@@ -209,7 +209,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
             reward = torch.tensor(reward, dtype=torch.float32, device=env.device)
 
             # Compute policy loss using your reward shaping function
-            shaped_reward = reward_shaper.shape(latent, logits, latent, latent)
+            shaped_reward = reward_shaper.shape(latent, logits, latent, latent).detach()
             scaled_reward = shaped_reward * 0.01  # example scale
             advantage = scaled_reward - value_net(latent).squeeze(-1).detach()
 
