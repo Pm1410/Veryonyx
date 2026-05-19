@@ -226,5 +226,58 @@ def train_offline_ppo():
     _log.success(f"💾 Trained PPO Policy successfully saved to {policy_save_path}")
     _log.success(f"💾 Trained PPO Value successfully saved to {value_save_path}")
 
+    # 5. Generate and Export OOF Soft Predictions for Meta-King Ingestion
+    policy.eval()
+    for symbol, timeframes in symbol_timeframes.items():
+        for tf in timeframes:
+            try:
+                csv_path = os.path.join(ROOT, "data", symbol, tf, "imagined_latents.csv")
+                labeled_path = os.path.join(ROOT, "data", symbol, tf, "labeled.parquet")
+                if not os.path.exists(csv_path) or not os.path.exists(labeled_path):
+                    _log.warning(f"⚠️ Missing files for {symbol}-{tf} soft pred generation.")
+                    continue
+
+                df_latents = pd.read_csv(csv_path)
+                df_labeled = pd.read_parquet(labeled_path)
+
+                # Strip confidence if present
+                arr_latents = df_latents.values.astype(np.float32)
+                if arr_latents.shape[1] == 129:
+                    arr_latents = arr_latents[:, :-1]
+
+                num_samples = min(len(arr_latents), len(df_labeled))
+                arr_latents = arr_latents[:num_samples]
+                
+                # Fetch timestamps from labeled data
+                if "timestamp" in df_labeled.columns:
+                    timestamps = df_labeled.iloc[:num_samples]["timestamp"].values
+                else:
+                    timestamps = df_labeled.index[:num_samples].values
+
+                # Inference through policy
+                latents_tensor = torch.tensor(arr_latents, dtype=torch.float32, device=DEVICE)
+                with torch.no_grad():
+                    logits = policy(latents_tensor)
+                    probs = torch.softmax(logits, dim=-1).cpu().numpy()
+
+                # Action mapping: 0 -> prob_up, 1 -> prob_down, 2 -> prob_neutral
+                df_preds = pd.DataFrame({
+                    "timestamp": timestamps,
+                    "prob_down": probs[:, 1],
+                    "prob_neutral": probs[:, 2],
+                    "prob_up": probs[:, 0],
+                    "model": "dreamer"
+                })
+                df_preds["timestamp"] = pd.to_datetime(df_preds["timestamp"])
+
+                out_dir = os.path.join(ROOT, "data", "processed", symbol, tf, "soft_preds")
+                os.makedirs(out_dir, exist_ok=True)
+                out_file = os.path.join(out_dir, "dreamer_oof.csv")
+                df_preds.to_csv(out_file, index=False)
+                _log.success(f"✅ Generated Dreamer OOF soft-predictions for {symbol}-{tf} to {out_file}")
+
+            except Exception as e:
+                _log.error(f"❌ Failed to generate soft preds for {symbol}-{tf}: {e}")
+
 if __name__ == "__main__":
     train_offline_ppo()
