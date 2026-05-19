@@ -16,7 +16,7 @@ from models.reinforcement_learning.simulate_rl_env import MultiTFMultiSymbolEnv 
 from models.evolutionary.evaluate_darwin_agent import evaluate_darwin_agent
 
 # === Set Working Dir ===
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 os.chdir(ROOT_DIR)
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
