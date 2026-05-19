@@ -150,7 +150,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
     any_tf = next(iter(imagined_data[any_symbol]))
     imagined_dim = imagined_data[any_symbol][any_tf].shape[1]
 
-    total_input_dim = real_feature_dim + imagined_dim
+    total_input_dim = (real_feature_dim + imagined_dim) * len(real_data)
     _log.info(f"Fusion Encoder input dim: {total_input_dim}")
     
 
@@ -183,6 +183,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
     # Training Loop
     for epoch in range(epochs):
         obs, _ = env.reset()
+        _log.info(f"ENV RESET OBS SHAPE: {obs.shape}")
         done = False
         cumulative_loss = 0
         while not done:

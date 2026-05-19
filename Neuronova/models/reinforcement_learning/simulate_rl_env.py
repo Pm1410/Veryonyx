@@ -63,8 +63,6 @@ class MultiTFMultiSymbolEnv(gym.Env):
             except Exception as e:
                 print(f"[⚠️ AGI] Failed to load imagined latents: {e}")
                 self.has_imagination = False
-        else:
-            self.has_imagination = False
 
         self.initial_balance = initial_balance
         self.slippage = slippage
