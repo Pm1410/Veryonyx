@@ -10,7 +10,7 @@ from utils.logger import info
 from models.evolutionary.agent_wrapper import load_agent_metadata, save_agent_metadata
 
 # === Constants ===
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 os.chdir(ROOT_DIR)
 
 REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
