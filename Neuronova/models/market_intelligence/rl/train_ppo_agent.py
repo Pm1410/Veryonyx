@@ -50,6 +50,30 @@ def load_data(symbol: str) -> pd.DataFrame:
     if not os.path.exists(path):
         raise FileNotFoundError(f"Data not found: {path}")
     df = pd.read_parquet(path)
+    
+    # Ingest Meta-King consensus signal as features
+    meta_path = os.path.join(NEURONOVA_ROOT, 'data', 'processed', symbol, TIMEFRAME, 'soft_preds', 'king_meta_oof.csv')
+    if os.path.exists(meta_path):
+        meta_df = pd.read_csv(meta_path)
+        if 'timestamp' in meta_df.columns:
+            meta_df['timestamp'] = pd.to_datetime(meta_df['timestamp'])
+            if 'timestamp' in df.columns:
+                df['timestamp'] = pd.to_datetime(df['timestamp'])
+                # Deduplicate to prevent key duplication on merge
+                meta_df = meta_df.drop_duplicates(subset=['timestamp'])
+                # Select only the relevant probability columns and timestamp
+                meta_df = meta_df[['timestamp', 'prob_down', 'prob_neutral', 'prob_up']]
+                # Rename to distinguish
+                meta_df = meta_df.rename(columns={
+                    'prob_down': 'meta_king_prob_down',
+                    'prob_neutral': 'meta_king_prob_neutral',
+                    'prob_up': 'meta_king_prob_up'
+                })
+                df = df.merge(meta_df, on='timestamp', how='left')
+                print(f"  🧠 Successfully merged Meta-King consensus signal features into PPO observation space!")
+    else:
+        print(f"  ⚠️ Meta-King consensus predictions not found at {meta_path}. Continuing without Meta-King features.")
+        
     df = df.dropna(subset=['close']).reset_index(drop=True)
     print(f"  Loaded {len(df):,} rows for {symbol}")
     return df
