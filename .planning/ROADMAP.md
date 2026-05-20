@@ -33,6 +33,16 @@
 Plans:
 - [x] Refactor RSSM, update dynamic paths, run rollouts, and train offline PPO Actor-Critic (Completed 2026-05-18)
 
+### Phase 6: 3 ultimate darwin agents
+
+**Goal:** Maintain exactly 10 active agents, preserved elites as-is, retired weak ones to graveyard, and adaptive parameter learning mutations centered on elites and shifted away from graveyard parameters.
+**Requirements:** locked via 06-CONTEXT.md
+**Depends on:** Phase 5
+**Plans:** 1 plan
+
+Plans:
+- [x] Implement adaptive parameter generator feedback, elite preservation training bypass, and sequential evaluations. [.planning/phases/06-3-ultimate-darwin-agents/06-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/06-3-ultimate-darwin-agents/06-PLAN.md)
+
 ---
-*Last updated: 2026-05-18 after Phase 5 completion*
+*Last updated: 2026-05-20 after Phase 6 completion*
 
