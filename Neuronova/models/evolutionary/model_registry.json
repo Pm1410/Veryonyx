@@ -83,7 +83,7 @@
     "id": "dreamer_000011",
     "type": "dreamer",
     "score": 0.0,
-    "status": "active",
+    "status": "graveyard",
     "path": "models_trained/dreamer_000011",
     "created": "2025-08-12T12:44:27"
   },
@@ -91,7 +91,7 @@
     "id": "dreamer_000012",
     "type": "dreamer",
     "score": 0.0,
-    "status": "active",
+    "status": "graveyard",
     "path": "models_trained/dreamer_000012",
     "created": "2025-08-12T12:44:27"
   },
@@ -99,7 +99,7 @@
     "id": "dreamer_000013",
     "type": "dreamer",
     "score": 0.0,
-    "status": "active",
+    "status": "graveyard",
     "path": "models_trained/dreamer_000013",
     "created": "2025-08-12T12:44:27"
   },
@@ -107,7 +107,7 @@
     "id": "dreamer_000014",
     "type": "dreamer",
     "score": 0.0,
-    "status": "active",
+    "status": "graveyard",
     "path": "models_trained/dreamer_000014",
     "created": "2025-08-12T12:44:27"
   },
@@ -115,7 +115,7 @@
     "id": "dreamer_000015",
     "type": "dreamer",
     "score": 0.0,
-    "status": "active",
+    "status": "graveyard",
     "path": "models_trained/dreamer_000015",
     "created": "2025-08-12T12:44:27"
   }

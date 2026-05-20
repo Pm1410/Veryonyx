@@ -249,6 +249,117 @@ def generate_mutated_config(parent, mutation_prob=0.3, intensity="medium", speci
     return new_config
 
 
+def generate_darwin_feedback_config(agent_id, elites_dir="Neuronova/models/evolutionary/elite_agents", graveyard_dir="Neuronova/models/evolutionary/graveyard"):
+    """
+    Generate a new configuration for agent_id based on stats from elite and graveyard configs.
+    If no elite or graveyard configs exist, falls back to generate_fresh_config.
+    """
+    import glob
+    import numpy as np
+    
+    elite_configs = []
+    for path in glob.glob(os.path.join(elites_dir, "**", "config.yaml"), recursive=True):
+        try:
+            with open(path, "r") as f:
+                elite_configs.append(yaml.safe_load(f))
+        except Exception as e:
+            info(f"⚠️ Error reading elite config {path}: {e}")
+            
+    graveyard_configs = []
+    for path in glob.glob(os.path.join(graveyard_dir, "**", "config.yaml"), recursive=True):
+        try:
+            with open(path, "r") as f:
+                graveyard_configs.append(yaml.safe_load(f))
+        except Exception as e:
+            info(f"⚠️ Error reading graveyard config {path}: {e}")
+            
+    if not elite_configs:
+        info("🧬 No elite agents found. Generating fresh config as baseline.")
+        return generate_fresh_config(agent_id)
+        
+    info(f"🧬 Found {len(elite_configs)} elites and {len(graveyard_configs)} graveyard agents to learn from.")
+    
+    # 1. Base the configuration template on a fresh config
+    config = generate_fresh_config(agent_id)
+    
+    # Parameters to optimize:
+    # (param_name, parent_key, bounds, is_int, options)
+    params_to_opt = [
+        ("lr", None, (1e-5, 1e-2), False, None),
+        ("gamma", None, (0.90, 0.999), False, None),
+        ("epochs", None, (5, 15), True, None),
+        ("hidden_size", None, (32, 1024), True, [32, 64, 128, 256, 320, 512, 1024]),
+        ("hold_penalty", "env", (-0.01, 0.0), False, None),
+        ("tp_pct", "env", (0.005, 0.03), False, None),
+        ("sl_pct", "env", (0.001, 0.01), False, None),
+        ("batch_size", "ppo", (32, 256), True, [32, 64, 96, 128, 256]),
+    ]
+    
+    def extract_val(cfg, param, parent_key):
+        if parent_key is None:
+            return cfg.get(param)
+        elif parent_key == "env":
+            return cfg.get("env", {}).get(param)
+        elif parent_key == "ppo":
+            return cfg.get("ppo", {}).get(param)
+        return None
+
+    def set_val(cfg, param, parent_key, value):
+        if parent_key is None:
+            cfg[param] = value
+        elif parent_key == "env":
+            cfg.setdefault("env", {})[param] = value
+        elif parent_key == "ppo":
+            cfg.setdefault("ppo", {})[param] = value
+
+    for param, parent_key, bounds, is_int, options in params_to_opt:
+        # Extract elite values
+        elite_vals = [extract_val(c, param, parent_key) for c in elite_configs]
+        elite_vals = [v for v in elite_vals if v is not None]
+        
+        # Extract graveyard values
+        grave_vals = [extract_val(c, param, parent_key) for c in graveyard_configs]
+        grave_vals = [v for v in grave_vals if v is not None]
+        
+        if not elite_vals:
+            continue
+            
+        mu_elite = float(np.mean(elite_vals))
+        sigma_elite = float(np.std(elite_vals)) if len(elite_vals) > 1 else mu_elite * 0.1
+        if sigma_elite == 0:
+            sigma_elite = abs(mu_elite) * 0.1 if mu_elite != 0 else 0.1
+            
+        # Sample value from Gaussian distribution centered on elites
+        sampled_val = random.gauss(mu_elite, sigma_elite)
+        
+        # Shift away from graveyard mean if graveyard data is available
+        if grave_vals:
+            mu_grave = float(np.mean(grave_vals))
+            shift_direction = 1.0 if mu_elite >= mu_grave else -1.0
+            shift_amt = 1.5 * sigma_elite * random.uniform(0.5, 1.5)
+            sampled_val += shift_direction * shift_amt
+            
+        # Enforce bounds
+        sampled_val = max(bounds[0], min(bounds[1], sampled_val))
+        
+        if options:
+            # Snap to closest allowed option
+            sampled_val = min(options, key=lambda x: abs(x - sampled_val))
+            
+        if is_int:
+            sampled_val = int(round(sampled_val))
+            
+        set_val(config, param, parent_key, sampled_val)
+        info(f"🧬 Darwin Learning Parameter [{param}]: Elite Avg={mu_elite:.6f}, Graveyard Avg={np.mean(grave_vals) if grave_vals else 0.0:.6f} -> Sampled & Shifted={sampled_val}")
+        
+    # Sync top-level lr and epochs to PPO
+    if "ppo" in config:
+        config["ppo"]["epochs"] = config["epochs"]
+        config["ppo"]["lr"] = config["lr"]
+        
+    return config
+
+
 # === Meta Generator ===
 def make_meta(agent_id):
     return {

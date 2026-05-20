@@ -17,7 +17,7 @@ REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
 MODELS_DIR = "Neuronova/models_trained"
 GRAVEYARD_DIR = "Neuronova/models/evolutionary/graveyard"
 SNAPSHOT_DIR = "Neuronova/models/evolutionary/snapshots"
-MAX_POPULATION = 15
+MAX_POPULATION = 10
 TOP_K = 5
 MIN_SCORE = 0.65
 
@@ -57,14 +57,11 @@ def load_population():
 
 # === UID Generator ===
 def generate_next_uid(registry):
-    existing_ids = sorted([
-        int(k.split("_")[-1]) for k in registry if k.startswith("dreamer_")
-    ])
-    for i in range(1, 16):
-        candidate = f"dreamer_{i:06d}"
-        if candidate not in registry:
-            return candidate
-    raise RuntimeError("No available dreamer UID")
+    existing_ids = [
+        int(k.split("_")[-1]) for k in registry if k.startswith("dreamer_") and "_" in k
+    ]
+    next_num = max(existing_ids) + 1 if existing_ids else 1
+    return f"dreamer_{next_num:06d}"
 
 
 # === Prune Weak Agents ===
@@ -121,7 +118,6 @@ def kill_agent(agent_id, registry):
 
 
 # === Add New Agents to Registry ===
-# === Add New Agents to Registry ===
 def add_new_agents(agent_dicts):
     registry = load_registry()
 
@@ -131,34 +127,47 @@ def add_new_agents(agent_dicts):
 
     if available_slots <= 0:
         info(f"⚠️ Population full ({current_active}/{MAX_POPULATION}). No new agents added.")
-        return
+        return []
 
-    agents_to_add = agent_dicts[:available_slots]
-    info(f"➕ Adding {len(agents_to_add)} new agent(s) (max {MAX_POPULATION})")
+    num_to_add = agent_dicts if isinstance(agent_dicts, int) else len(agent_dicts)
+    num_to_add = min(num_to_add, available_slots)
+    
+    if num_to_add <= 0:
+        return []
 
-    for agent in agents_to_add:
-        if "id" in agent and agent["id"] in registry:
-            # 🛠 Mutating existing agent in-place
-            uid = agent["id"]
-            agent["path"] = registry[uid].get("path", os.path.join("Neuronova", "models_trained", uid))
-            agent["status"] = "active"
-            agent["score"] = agent.get("score", 0.0)
-            agent["mutated"] = datetime.now().isoformat()
-            info(f"🔄 Updated existing agent: {uid}")
-        else:
-            # 🆕 New agent as before
-            uid = generate_next_uid(registry)
-            agent["id"] = uid
-            agent["path"] = os.path.join("Neuronova", "models_trained", uid)
-            agent["status"] = "active"
-            agent["score"] = 0.0
-            agent["created"] = datetime.now().isoformat()
-            info(f"✨ New agent added: {uid}")
+    info(f"➕ Adding {num_to_add} new agent(s) (max {MAX_POPULATION})")
+    added_agents = []
 
-        save_agent_metadata(agent)
-        registry[uid] = agent
+    import yaml
+    from models.evolutionary.seed_agent_generator import generate_darwin_feedback_config
+
+    for _ in range(num_to_add):
+        uid = generate_next_uid(registry)
+        agent_path = os.path.join(MODELS_DIR, uid)
+        os.makedirs(agent_path, exist_ok=True)
+        
+        # Generate the adaptive parameter feedback config
+        config = generate_darwin_feedback_config(uid)
+        config_path = os.path.join(agent_path, "config.yaml")
+        with open(config_path, "w") as f:
+            yaml.safe_dump(config, f)
+            
+        agent_meta = {
+            "id": uid,
+            "path": agent_path,
+            "status": "active",
+            "score": 0.0,
+            "created": datetime.now().isoformat(),
+            "type": "dreamer"
+        }
+        
+        save_agent_metadata({"id": uid, "meta": agent_meta})
+        registry[uid] = agent_meta
+        added_agents.append(uid)
+        info(f"✨ New agent added with Darwin Adaptive Parameters: {uid}")
 
     save_registry(registry)
+    return added_agents
 
 
 
