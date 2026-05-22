@@ -43,6 +43,40 @@ Plans:
 Plans:
 - [x] Implement adaptive parameter generator feedback, elite preservation training bypass, and sequential evaluations. [.planning/phases/06-3-ultimate-darwin-agents/06-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/06-3-ultimate-darwin-agents/06-PLAN.md)
 
+## Phase 7: Ultimate Meta Model (King)
+- Ingest every column from `labelled.parquet`.
+- Consume OOF soft predictions from all 16 specialist sub‑models without data leakage.
+- Train the Meta‑King ensemble based on the full feature set.
+- Generate `king_oof` artifacts for backtesting.
+- Integrate the meta‑model into the prediction section of the architecture per blueprint.
+## Phase 8: Ultimate Execution Layer
+- Build the final PPO RL Agent to serve as the Execution Executive, evaluating trades against account state, fees, and margin.
+- Integrate the Dreamer Actor to simulate (imagine) 15-step trade trajectories to filter out low EV signals.
+- Implement dynamic Kelly criterion for position sizing, bounded by confidence and volatility context.
+- Finalize the action space (HOLD, LONG, SHORT, CLOSE, REDUCE) based on the comprehensive 16-feature observation state.
+- Output final live execution directives to the API.
+
+### Phase 9: Honest Architecture for Max Profit
+
+**Goal:** Simplify execution layer complexity and focus strictly on Meta-King forecasts, calibrated Kelly sizing, regime-gated entry thresholds, and a simplified exit-only RL agent to maximize trading profitability.
+**Requirements**:
+- Add funding rate signal features to Layer 0.
+- Add BTC dominance and cross-symbol lead-lag features to Layer 0.
+- Simplify SSL pre-training latent size to 64-dim and add regime-conditioned contrastive loss.
+- Streamline Specialist Council to 10 specialists, cutting ngboost, tabnet, neuralode, fusionencoder, and 2 darwin agents.
+- Implement a Regime-Specialist Router to route forecasts dynamically.
+- Implement Meta-King calibration using Temperature Scaling / CalibratedClassifierCV.
+- Implement Dynamic Confidence Thresholds by market regime.
+- Build walk-forward validation for robust parameter and confidence-threshold testing.
+- Redesign execution layer to bypass RL entry, gating entry strictly by regime-specific confidence thresholds and calibrated Kelly sizing, with a simple exit-only RL agent.
+**Depends on:** Phase 8
+**Plans:** 3 plans
+
+Plans:
+- [ ] Implement Layer 0/1 Upgrades (Feature Integration & SSL Latent Dimensionality Reduction) [.planning/phases/09-honest-architecture-for-max-profit/09-01-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/09-honest-architecture-for-max-profit/09-01-PLAN.md)
+- [ ] Implement Specialist Council Streamlining & Regime Router [.planning/phases/09-honest-architecture-for-max-profit/09-02-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/09-honest-architecture-for-max-profit/09-02-PLAN.md)
+- [ ] Implement Meta-King Calibration, Walk-Forward Validation, & Exit Management [.planning/phases/09-honest-architecture-for-max-profit/09-03-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/09-honest-architecture-for-max-profit/09-03-PLAN.md)
+
 ---
-*Last updated: 2026-05-20 after Phase 6 completion*
+*Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
