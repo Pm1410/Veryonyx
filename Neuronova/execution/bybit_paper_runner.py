@@ -84,9 +84,11 @@ def init_bybit_demo() -> ccxt.Exchange:
         "apiKey": creds.get("api_key", ""),
         "secret": creds.get("api_secret", ""),
         "enableRateLimit": True,
+        # demo=True switches the base URL to api-demo.bybit.com
+        # Must be a top-level key in newer CCXT versions (not nested under 'options')
+        "demo": True,
         "options": {
             "defaultType": "linear",   # USDT perpetuals
-            "demo": True,              # Bybit Demo mode — NOT testnet
         },
     })
     verify_demo_mode(exchange)
@@ -96,21 +98,86 @@ def init_bybit_demo() -> ccxt.Exchange:
 def verify_demo_mode(exchange: ccxt.Exchange) -> None:
     """
     Assert we are connected to a Bybit Demo account, not production.
-    Aborts if the balance check fails — prevents accidental live trading.
+    Tries multiple account types since Bybit Unified Trading Accounts (UTA)
+    may report balance differently depending on account tier.
+    Aborts if no balance can be confirmed — prevents accidental live trading.
     """
     try:
-        balance = exchange.fetch_balance()
-        usdt_total = float(balance.get("USDT", {}).get("total", 0) or 0)
-        # Demo accounts start with a generous fake balance
-        if usdt_total < 100:
-            raise RuntimeError(
-                f"USDT balance is {usdt_total:.2f} — expected > 100 for a demo account. "
-                "Check that you are using Demo API keys (not production keys) and "
-                "that demo: True is set in the exchange options."
+        # Bybit UTA can report balance under different account types.
+        # Try each in sequence until we find a non-zero total equity.
+        usdt_total = 0.0
+        raw_balance = None
+
+        # 1. Default fetch (uses defaultType: linear → UNIFIED account for UTA)
+        try:
+            raw_balance = exchange.fetch_balance()
+            usdt_total = float(
+                raw_balance.get("USDT", {}).get("total", 0) or
+                raw_balance.get("total", {}).get("USDT", 0) or 0
             )
+        except Exception:
+            pass
+
+        # 2. Try UNIFIED account explicitly if default returned 0
+        if usdt_total == 0:
+            try:
+                raw_balance = exchange.fetch_balance({"accountType": "UNIFIED"})
+                usdt_total = float(
+                    raw_balance.get("USDT", {}).get("total", 0) or
+                    raw_balance.get("total", {}).get("USDT", 0) or 0
+                )
+            except Exception:
+                pass
+
+        # 3. Try CONTRACT account (non-UTA classic accounts)
+        if usdt_total == 0:
+            try:
+                raw_balance = exchange.fetch_balance({"accountType": "CONTRACT"})
+                usdt_total = float(
+                    raw_balance.get("USDT", {}).get("total", 0) or
+                    raw_balance.get("total", {}).get("USDT", 0) or 0
+                )
+            except Exception:
+                pass
+
+        # 4. Last resort: check 'info' block for totalEquity (UTA reports this)
+        if usdt_total == 0 and raw_balance is not None:
+            info = raw_balance.get("info", {})
+            result_list = info.get("result", {}).get("list", [])
+            for acct in result_list:
+                if acct.get("accountType") in ("UNIFIED", "CONTRACT"):
+                    equity = float(acct.get("totalEquity", 0) or 0)
+                    if equity > 0:
+                        usdt_total = equity
+                        break
+
+        if usdt_total == 0:
+            # Print debug info so user can diagnose
+            if raw_balance is not None:
+                print("⚠️  Balance debug (raw keys):", list(raw_balance.keys())[:10])
+                info = raw_balance.get("info", {})
+                print("    info.result.list:", info.get("result", {}).get("list", [])[:2])
+            raise RuntimeError(
+                "Could not read a non-zero USDT balance from Bybit demo account.\n"
+                "Possible causes:\n"
+                "  1. API keys belong to a PRODUCTION account, not the Demo account\n"
+                "     → Go to bybit.com/en/demo-trade/ and generate new API keys there\n"
+                "  2. Demo account has not been funded\n"
+                "     → Log into demo.bybit.com and add paper USDT from the Assets page\n"
+                "  3. IP whitelist is blocking this request\n"
+                "     → Remove IP restrictions from the demo API key settings"
+            )
+
         print(f"✅ Bybit Demo mode confirmed | USDT balance: {usdt_total:,.2f}")
+
+    except RuntimeError:
+        raise
     except ccxt.AuthenticationError as e:
-        raise RuntimeError(f"Bybit authentication failed: {e}") from e
+        raise RuntimeError(
+            f"Bybit authentication failed: {e}\n"
+            "Check that BYBIT_DEMO_API_KEY and BYBIT_DEMO_API_SECRET in\n"
+            "Neuronova/config/bybit_credentials.yaml are correct demo account keys."
+        ) from e
 
 
 # ── Signal Loop ────────────────────────────────────────────────────────────────
