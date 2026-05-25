@@ -77,30 +77,38 @@ def _load_credentials() -> dict:
     return creds.get("bybit_demo", {})
 
 
-def init_bybit_demo() -> ccxt.Exchange:
+def init_bybit_demo() -> tuple[ccxt.Exchange, ccxt.Exchange]:
     """
-    Initialize and return a Bybit Demo Trading exchange object.
+    Initialize and return Bybit exchange objects.
 
-    CCXT 4.x note: the 'demo=True' top-level flag does not reliably switch
-    Bybit to the demo endpoint. Instead, we swap in the 'demotrading' URL set
-    which points to api-demo.bybit.com — the correct Bybit Demo Trading API.
-
-    Your API keys MUST be generated from: https://www.bybit.com/en/demo-trade/
-    (NOT from bybit.com — the demo site has a completely separate key system)
+    CCXT 4.5.x has compatibility issues with Bybit's Demo Trading environment
+    because it tries to load public markets using authenticated demo keys (which Bybit rejects).
+    To fix this, we use a dual-exchange strategy:
+      1. public_exchange: No keys, uses mainnet for public OHLCV data.
+      2. private_exchange: Demo keys, uses api-demo.bybit.com for raw v5 private calls.
     """
     creds = _load_credentials()
-    exchange = ccxt.bybit({
+
+    # 1. Public Exchange (for candles)
+    public_exchange = ccxt.bybit({
+        "enableRateLimit": True,
+        "options": {"defaultType": "linear"},
+    })
+
+    # 2. Private Exchange (for demo orders and balance)
+    private_exchange = ccxt.bybit({
         "apiKey": creds.get("api_key", ""),
         "secret": creds.get("api_secret", ""),
         "enableRateLimit": True,
         "options": {
-            "defaultType": "linear",   # USDT perpetuals
+            "defaultType": "linear",
         },
     })
     # Swap live URLs → demo trading URLs (api-demo.bybit.com)
-    exchange.urls["api"] = exchange.urls["demotrading"]
-    verify_demo_mode(exchange)
-    return exchange
+    private_exchange.urls["api"] = private_exchange.urls["demotrading"]
+
+    verify_demo_mode(private_exchange)
+    return public_exchange, private_exchange
 
 
 def verify_demo_mode(exchange: ccxt.Exchange) -> None:
@@ -116,48 +124,22 @@ def verify_demo_mode(exchange: ccxt.Exchange) -> None:
         usdt_total = 0.0
         raw_balance = None
 
-        # 1. Default fetch (uses defaultType: linear → UNIFIED account for UTA)
-        try:
-            raw_balance = exchange.fetch_balance()
-            usdt_total = float(
-                raw_balance.get("USDT", {}).get("total", 0) or
-                raw_balance.get("total", {}).get("USDT", 0) or 0
-            )
-        except Exception:
-            pass
+        # Use raw v5 endpoint to bypass CCXT's internal market loading
+        raw_bal = exchange.private_get_v5_account_wallet_balance({"accountType": "UNIFIED"})
+        for acct in raw_bal.get("result", {}).get("list", []):
+            equity = float(acct.get("totalEquity", 0) or 0)
+            if equity > 0:
+                usdt_total = equity
+                break
 
-        # 2. Try UNIFIED account explicitly if default returned 0
         if usdt_total == 0:
-            try:
-                raw_balance = exchange.fetch_balance({"accountType": "UNIFIED"})
-                usdt_total = float(
-                    raw_balance.get("USDT", {}).get("total", 0) or
-                    raw_balance.get("total", {}).get("USDT", 0) or 0
-                )
-            except Exception:
-                pass
-
-        # 3. Try CONTRACT account (non-UTA classic accounts)
-        if usdt_total == 0:
-            try:
-                raw_balance = exchange.fetch_balance({"accountType": "CONTRACT"})
-                usdt_total = float(
-                    raw_balance.get("USDT", {}).get("total", 0) or
-                    raw_balance.get("total", {}).get("USDT", 0) or 0
-                )
-            except Exception:
-                pass
-
-        # 4. Last resort: check 'info' block for totalEquity (UTA reports this)
-        if usdt_total == 0 and raw_balance is not None:
-            info = raw_balance.get("info", {})
-            result_list = info.get("result", {}).get("list", [])
-            for acct in result_list:
-                if acct.get("accountType") in ("UNIFIED", "CONTRACT"):
-                    equity = float(acct.get("totalEquity", 0) or 0)
-                    if equity > 0:
-                        usdt_total = equity
-                        break
+            # Try CONTRACT account as fallback for older demo setups
+            raw_bal = exchange.private_get_v5_account_wallet_balance({"accountType": "CONTRACT"})
+            for acct in raw_bal.get("result", {}).get("list", []):
+                equity = float(acct.get("totalEquity", 0) or 0)
+                if equity > 0:
+                    usdt_total = equity
+                    break
 
         if usdt_total == 0:
             # Print debug info so user can diagnose
@@ -286,15 +268,29 @@ def place_demo_order(
     exchange: ccxt.Exchange, symbol: str, direction: int, size: float
 ) -> dict:
     """
-    Place a demo market order. Returns the order dict on success, empty dict on failure.
-    In demo mode, all fills are simulated against real order book prices.
+    Place a demo market order using raw Bybit v5 API.
+    Returns the order dict on success, empty dict on failure.
     """
-    side = "buy" if direction == 1 else "sell"
+    side = "Buy" if direction == 1 else "Sell"
+    # Convert ccxt symbol (e.g. BTC/USDT:USDT) back to Bybit symbol (BTCUSDT) if needed
+    bybit_symbol = symbol.replace("/", "").replace(":USDT", "")
     try:
-        order = exchange.create_order(symbol, "market", side, round(size, 6))
-        fill_price = float(order.get("average") or order.get("price") or 0)
-        print(f"📋 Order placed: {side.upper()} {round(size, 6)} {symbol} @ {fill_price:.2f}")
-        return order
+        order = exchange.private_post_v5_order_create({
+            "category": "linear",
+            "symbol": bybit_symbol,
+            "side": side,
+            "orderType": "Market",
+            "qty": str(round(size, 6))
+        })
+        if str(order.get("retCode")) != "0":
+            print(f"❌ Order API error: {order.get('retMsg')}")
+            return {}
+
+        # Since it's a raw market order, we don't get the fill price back instantly in the response
+        # In a real system we'd fetch the trade history. For paper trading, we will just use the last candle close.
+        # We return a dummy dict, the main loop will grab the current price.
+        print(f"📋 Order placed: {side.upper()} {round(size, 6)} {bybit_symbol}")
+        return {"id": order.get("result", {}).get("orderId"), "status": "closed"}
     except Exception as e:
         print(f"❌ Order placement failed: {e}")
         return {}
@@ -315,9 +311,15 @@ def close_position(
 
     # Place the closing order (demo mode)
     try:
-        # We don't know exact size from position dict — use a nominal size for demo
         size = position.get("size", 0.001)
-        exchange.create_order(symbol, "market", close_side, round(size, 6))
+        bybit_symbol = symbol.replace("/", "").replace(":USDT", "")
+        exchange.private_post_v5_order_create({
+            "category": "linear",
+            "symbol": bybit_symbol,
+            "side": "Sell" if close_side == "sell" else "Buy",
+            "orderType": "Market",
+            "qty": str(round(size, 6))
+        })
     except Exception as e:
         print(f"⚠️  Close order error (PnL recorded anyway): {e}")
 
@@ -337,7 +339,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     print("=" * 60)
 
     # ── Initialize ────────────────────────────────────────────────
-    exchange = init_bybit_demo()
+    public_exchange, private_exchange = init_bybit_demo()
     circuit_breaker = CircuitBreaker()
     meta_king = load_meta_king(symbol)
     capital = INITIAL_CAPITAL
@@ -377,11 +379,11 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 )
 
             # ── Wait for next closed candle ────────────────────────
-            candle = wait_for_candle_close(exchange, symbol, interval)
+            candle = wait_for_candle_close(public_exchange, symbol, interval)
             price = float(candle[4])   # close price
 
             # ── Build features ────────────────────────────────────
-            features = build_live_features(exchange, symbol, interval)
+            features = build_live_features(public_exchange, symbol, interval)
             regime = int(features.get("latent_regime", 1))
             transition_prob = float(features.get("regime_transition_prob", 0.0))
             atr = float(features.get("atr_14_15m", price * 0.01))
@@ -415,7 +417,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 )
 
                 if exit_signal in ("CLOSE", "REDUCE_50%"):
-                    pnl_pct = close_position(exchange, symbol, position, price)
+                    pnl_pct = close_position(private_exchange, symbol, position, price)
                     circuit_breaker.record_trade(pnl_pct)
 
                     # Build full trade record for CSV
@@ -456,7 +458,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                             expected_pnl = get_expected_pnl(regime, confidence, expected_pnl_table)
 
                         size = kelly_position_size(confidence, rr, capital, max_kelly)
-                        order = place_demo_order(exchange, symbol, direction, size / price)
+                        order = place_demo_order(private_exchange, symbol, direction, size / price)
                         entry_price = float(
                             order.get("average") or order.get("price") or price
                         )
