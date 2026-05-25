@@ -10,6 +10,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from Neuronova.backtest.backtest_trailing_manager import TrailingExitManager, compute_tpsl
+from Neuronova.models.train_meta_model import load_and_merge_data
 
 def kelly_position_size(confidence, rr, capital, max_kelly):
     if rr <= 0:
@@ -19,80 +20,54 @@ def kelly_position_size(confidence, rr, capital, max_kelly):
     kelly = (p_win * rr - p_loss) / rr
     return capital * min(max(kelly, 0.05), max_kelly)
 
-def build_meta_features(specialist_row, row):
-    # Depending on how the meta model was trained, we may just need the predictions
-    # We will pass the specialist probabilities.
-    return specialist_row.to_list()  # placeholder - adapt as needed
-
-def load_specialist_oofs(symbol, interval):
-    # This might load 'data/processed/{symbol}/{interval}/soft_preds/specialists_oof.parquet'
-    path = os.path.join(PROJECT_ROOT, f"data/processed/{symbol}/{interval}/soft_preds/specialists_oof.parquet")
-    if os.path.exists(path):
-        return pd.read_parquet(path)
-    # Mocking for dry-run
-    return pd.DataFrame()
-
-def run_full_backtest(symbol="SOLUSDT", interval="15m"):
+def run_full_backtest(symbol="BTCUSDT", interval="15m"):
     print(f"🚀 Starting Full Architecture Backtest for {symbol} ({interval})...")
     capital = 10000.0
     FEE = 0.00075
-    REGIME_THRESHOLDS = {0: 0.70, 1: 0.58, 2: 0.65}
+    REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}  # FIXED THRESHOLDS based on user analysis
     
-    # 1. Load the REAL specialist OOF predictions
-    specialist_preds = load_specialist_oofs(symbol, interval)
-    
-    # 2. Load raw features for regime detection
-    features_path = os.path.join(PROJECT_ROOT, f"data/processed/{symbol}/{interval}/labeled.parquet")
-    if not os.path.exists(features_path):
-        print(f"Features file not found at {features_path}. Cannot run backtest.")
+    # 1. Load the REAL merged data (features + specialist OOF predictions)
+    try:
+        X, y, timestamps = load_and_merge_data(symbol, interval)
+    except Exception as e:
+        print(f"Failed to load and merge data: {e}. Cannot run backtest.")
         return
-    features = pd.read_parquet(features_path)
-    
-    # 3. Load the trained Meta-King (calibrated)
-    meta_king_path = os.path.join(PROJECT_ROOT, f"models/trained/meta_king_{symbol}_{interval}.joblib")
+        
+    # 2. Load the trained Meta-King (calibrated, fold 0 as proxy for ensemble here)
+    meta_king_path = os.path.join(PROJECT_ROOT, f"Neuronova/models/trained/Assets/{symbol}/{interval}/Meta King/meta_king/king_fold_0.pkl")
     if not os.path.exists(meta_king_path):
         print(f"Meta King model not found at {meta_king_path}.")
         return
     meta_king = joblib.load(meta_king_path)
     
-    # 4. Load the RegimeRouter (it has rolling weights from training)
-    router_path = os.path.join(PROJECT_ROOT, f"models/trained/regime_router_{symbol}.pkl")
-    if not os.path.exists(router_path):
-        print(f"Regime Router model not found at {router_path}.")
-        return
-    # RegimeRouter = ... logic load
-    
     # Backtest only on the held-out 10% slice
-    backtest_start = int(len(features) * 0.90)
-    features_bt = features.iloc[backtest_start:].reset_index(drop=True)
-    
-    if len(specialist_preds) > 0:
-        preds_bt = specialist_preds.iloc[backtest_start:].reset_index(drop=True)
-    else:
-        print("Warning: Specialist OOF predictions not available. Exiting dry run.")
-        return
+    backtest_start = int(len(X) * 0.90)
+    X_bt = X.iloc[backtest_start:].reset_index(drop=True)
+    timestamps_bt = timestamps[backtest_start:]
     
     trades = []
     position = None
     trailing_exit = None
     
-    for i, row in features_bt.iterrows():
-        ts = row.get("timestamp", row.name)
-        regime = int(row.get("regime_state", 1))
+    # Generate Meta-King predictions in bulk for speed
+    print("Generating Meta-King predictions...")
+    try:
+        probs_all = meta_king.predict_proba(X_bt)
+        raw_probs = probs_all
+    except Exception as e:
+        print(f"Error predicting with Meta King: {e}")
+        probs_all = np.full((len(X_bt), 3), 0.33)
+        raw_probs = np.full((len(X_bt), 3), 0.33)
+        
+    for i, row in X_bt.iterrows():
+        ts = timestamps_bt[i] if i < len(timestamps_bt) else row.name
+        regime = int(row.get("latent_regime", 1))
         transition_prob = float(row.get("regime_transition_prob", 0.0))
         atr = float(row.get("atr_14_15m", row.get("current_atr", 0.01)))
         price = float(row.get("close", 1.0))
         
-        # Step 1: RegimeRouter weights specialists (Placeholder logic, adapt to actual router)
-        specialist_row = preds_bt.iloc[i]
-        
         # Step 2: Meta-King final signal
-        meta_features = build_meta_features(specialist_row, row)
-        try:
-            probs = meta_king.predict_proba([meta_features])[0]
-        except Exception:
-            # Fallback if shape mismatch or model not mockable
-            probs = [0.33, 0.34, 0.33]
+        probs = probs_all[i]
             
         prob_up, prob_neutral, prob_down = probs[2], probs[1], probs[0]
         confidence = max(prob_up, prob_down)
@@ -157,6 +132,24 @@ def run_full_backtest(symbol="SOLUSDT", interval="15m"):
         # Update hours in trade
         if position is not None:
             position["hours_in_trade"] += 0.25  # Assuming 15m candle = 0.25 hours
+
+    # === DIAGNOSTICS ===
+    print("\n=== CONFIDENCE DISTRIBUTION ===")
+    try:
+        print(f"Raw  | max: {raw_probs.max(axis=1).max():.3f} | mean: {raw_probs.max(axis=1).mean():.3f} | >0.70: {(raw_probs.max(axis=1)>0.70).mean():.1%}")
+        print(f"Cal  | max: {probs_all.max(axis=1).max():.3f}  | mean: {probs_all.max(axis=1).mean():.3f} | >0.70: {(probs_all.max(axis=1)>0.70).mean():.1%}")
+    except Exception as e:
+        print(f"Could not calculate distribution: {e}")
+
+    print(f"\n=== REGIME DISTRIBUTION ===")
+    print(X_bt["latent_regime"].value_counts(normalize=True))
+
+    if len(X_bt) > 100:
+        sample_row = X_bt.iloc[100]
+        tp, sl, rr = compute_tpsl(sample_row, direction=1, price=float(sample_row.get("close", 1.0)))
+        print(f"\n=== SAMPLE TP/SL ===")
+        print(f"TP: {tp:.4f} | SL: {sl:.4f} | R:R: {rr:.2f}")
+        print(f"ATR: {float(sample_row.get('atr_14_15m', sample_row.get('current_atr', 0))):.4f}")
     
     if len(trades) > 0:
         return analyze_trades(trades)
@@ -208,7 +201,102 @@ def analyze_trades(trades):
     print(f"\nBy Regime:\n{regime_analysis}")
     print(f"\nBy Confidence:\n{conf_analysis}")
     
+    # === CONFIDENCE SPLIT ===
+    low_conf  = df[df["confidence"].between(0.65, 0.70, inclusive="right")]
+    high_conf = df[df["confidence"] > 0.70]
+    
+    low_pf = low_conf[low_conf.pnl>0].pnl.sum() / abs(low_conf[low_conf.pnl<0].pnl.sum()) if len(low_conf[low_conf.pnl<0]) > 0 else float('inf')
+    high_pf = high_conf[high_conf.pnl>0].pnl.sum() / abs(high_conf[high_conf.pnl<0].pnl.sum()) if len(high_conf[high_conf.pnl<0]) > 0 else float('inf')
+    
+    print(f"\n=== CONFIDENCE SPLIT ===")
+    print(f"Low  (0.65-0.70]: {len(low_conf)} trades | PF: {low_pf:.2f} | Mean PnL: {low_conf.pnl.mean():.3%}")
+    print(f"High (0.70+):     {len(high_conf)} trades | PF: {high_pf:.2f} | Mean PnL: {high_conf.pnl.mean():.3%}")
+    
     return df
 
+
+def build_expected_pnl_table(
+    backtest_trades_df: pd.DataFrame,
+    output_path: str = "Neuronova/logs/backtest_expected_pnl_table.csv",
+) -> pd.DataFrame:
+    """
+    Groups Phase 10/11 backtest trades by regime + confidence bucket.
+    Saves a lookup table used at paper trading entry time to populate
+    the backtest_expected_pnl field in the trade log.
+
+    Call once after run_full_backtest() completes. Re-run if model is retrained.
+
+    Args:
+        backtest_trades_df: DataFrame returned by run_full_backtest() / analyze_trades().
+                            Must have columns: confidence, regime, pnl.
+        output_path: Where to write the lookup CSV.
+
+    Returns:
+        The computed lookup table as a DataFrame.
+    """
+    df = backtest_trades_df.copy()
+
+    # Bucket confidence into the 4 bands used during paper trading
+    df["conf_bucket"] = pd.cut(
+        df["confidence"],
+        bins=[0.65, 0.70, 0.75, 0.80, 1.0],
+        labels=["0.65-0.70", "0.70-0.75", "0.75-0.80", "0.80+"],
+        right=True,
+        include_lowest=False,
+    )
+
+    table = (
+        df.groupby(["regime", "conf_bucket"], observed=True)["pnl"]
+        .agg(
+            mean_pnl="mean",
+            median_pnl="median",
+            count="count",
+            win_rate=lambda x: (x > 0).mean(),
+        )
+        .reset_index()
+    )
+
+    out_dir = os.path.dirname(output_path) if os.path.dirname(output_path) else "."
+    os.makedirs(out_dir, exist_ok=True)
+    table.to_csv(output_path, index=False)
+    print(f"✅ Expected PnL table saved: {output_path} ({len(table)} rows)")
+    return table
+
+
+def get_expected_pnl(regime: int, confidence: float, table: pd.DataFrame) -> float:
+    """
+    Looks up expected mean PnL from the pre-computed backtest_expected_pnl_table.
+    Returns 0.0 if no matching row found (e.g., new regime/confidence combination).
+
+    Args:
+        regime:     Integer regime label (0, 1, or 2).
+        confidence: Meta-King confidence score (0.0-1.0).
+        table:      DataFrame from build_expected_pnl_table() or loaded from CSV.
+
+    Returns:
+        Mean PnL from backtest for this regime/confidence bucket, or 0.0 if unknown.
+    """
+    bins = [0.65, 0.70, 0.75, 0.80, 1.0]
+    labels = ["0.65-0.70", "0.70-0.75", "0.75-0.80", "0.80+"]
+    conf_bucket = None
+    for i in range(len(bins) - 1):
+        if bins[i] < confidence <= bins[i + 1]:
+            conf_bucket = labels[i]
+            break
+
+    if conf_bucket is None:
+        return 0.0
+
+    row = table[
+        (table["regime"] == regime) & (table["conf_bucket"] == conf_bucket)
+    ]
+    if len(row) == 0:
+        return 0.0
+    return float(row["mean_pnl"].iloc[0])
+
+
 if __name__ == "__main__":
-    run_full_backtest()
+    result_df = run_full_backtest("BTCUSDT", "15m")
+    if result_df is not None:
+        build_expected_pnl_table(result_df)
+
