@@ -73,6 +73,7 @@ Recent decisions affecting current work:
 - Phase 5 added and completed: ultimate world model (Dreamer RSSM + Actor-Critic sequence training)
 - Phase 6 added and completed: 3 ultimate darwin agents
 - Phase 9 added: Honest Architecture for Max Profit
+- Phase 10 added: Full Architecture Backtest and Dynamic TPSL
 
 ### Pending Todos
 
