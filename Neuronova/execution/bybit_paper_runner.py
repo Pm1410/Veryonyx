@@ -78,19 +78,27 @@ def _load_credentials() -> dict:
 
 
 def init_bybit_demo() -> ccxt.Exchange:
-    """Initialize and return a Bybit Demo Trading exchange object."""
+    """
+    Initialize and return a Bybit Demo Trading exchange object.
+
+    CCXT 4.x note: the 'demo=True' top-level flag does not reliably switch
+    Bybit to the demo endpoint. Instead, we swap in the 'demotrading' URL set
+    which points to api-demo.bybit.com — the correct Bybit Demo Trading API.
+
+    Your API keys MUST be generated from: https://www.bybit.com/en/demo-trade/
+    (NOT from bybit.com — the demo site has a completely separate key system)
+    """
     creds = _load_credentials()
     exchange = ccxt.bybit({
         "apiKey": creds.get("api_key", ""),
         "secret": creds.get("api_secret", ""),
         "enableRateLimit": True,
-        # demo=True switches the base URL to api-demo.bybit.com
-        # Must be a top-level key in newer CCXT versions (not nested under 'options')
-        "demo": True,
         "options": {
             "defaultType": "linear",   # USDT perpetuals
         },
     })
+    # Swap live URLs → demo trading URLs (api-demo.bybit.com)
+    exchange.urls["api"] = exchange.urls["demotrading"]
     verify_demo_mode(exchange)
     return exchange
 
