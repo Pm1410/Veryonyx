@@ -87,6 +87,67 @@ Plans:
 Plans:
 - [ ] TBD (run /gsd-plan-phase 10 to break down)
 
+### Phase 11: Paper Trading with BYBIT account
+
+**Goal:** Connect the validated architecture to a Bybit paper trading account, log every trade with full metadata, and compare live execution against backtest expectations over 4 weeks before making a go-live capital decision.
+**Depends on:** Phase 10
+**Plans:** 3 plans
+
+#### Setup Requirements
+
+**Trade Log Schema** — every trade must record:
+```python
+trade_log = {
+    "timestamp":             str,
+    "symbol":                str,
+    "direction":             int,    # +1 or -1
+    "entry_price":           float,
+    "exit_price":            float,
+    "pnl_pct":               float,  # after fees
+    "exit_reason":           str,
+    "confidence":            float,
+    "regime":                int,
+    "atr_at_entry":          float,
+    "tp_set":                float,
+    "sl_set":                float,
+    "hours_held":            float,
+    "backtest_expected_pnl": float,  # what backtest predicted for similar setups
+}
+```
+
+**Weekly KPIs to Compare Against Backtest:**
+| Metric | Backtest Baseline | Pause Threshold |
+|--------|------------------|-----------------|
+| Profit Factor | 1.22 | < 0.90 → something broken |
+| Win Rate | 51% | < 42% → model degraded |
+| R:R Ratio | 1.17 | < 0.90 → TP/SL wrong in live conditions |
+
+**Circuit Breakers:**
+```python
+PAPER_TRADE_CIRCUIT_BREAKERS = {
+    "consecutive_losses":    7,     # pause 48h if 7 SL hits in a row
+    "weekly_drawdown":      -0.08,  # pause if down 8% in a week
+    "model_retrain_trigger": 14,    # retrain everything after 14 days
+}
+```
+
+**Observation Schedule:**
+- **Week 1–2:** Observe only. Do NOT touch parameters.
+- **Week 3–4:** Compare live vs backtest trade-by-trade.
+  - Are exit reasons matching? (`time_stop` ≈ 16%, `tp` ≈ 23%)
+
+**Decision Gate (after 4 weeks):**
+| Live PF | Decision |
+|---------|----------|
+| > 1.10 | Go live with 20% of intended capital |
+| 0.95–1.10 | Paper trade 2 more weeks; check regime drift |
+| < 0.95 | Structural issue — do NOT go live |
+
+Plans:
+- [ ] Core paper trading infrastructure: REST poller, CircuitBreaker, 14-field CSV logger → `11-01-PLAN.md`
+- [ ] Bybit demo config + expected PnL lookup table builder → `11-02-PLAN.md`
+- [ ] Weekly KPI report with live-vs-backtest comparison and go/no-go gate → `11-03-PLAN.md`
+
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
