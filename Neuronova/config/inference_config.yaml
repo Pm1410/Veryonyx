@@ -46,3 +46,14 @@ position_size_range:
 # === Optional Future Hooks ===
 trend_filter: false        # Enable if using trend-momentum multiplier
 telegram_bot: false        # Enable if sending to Telegram
+
+# === PAPER TRADING — BYBIT DEMO ===
+# Credentials: Bybit Demo Account → API Management
+# Do NOT hardcode keys here. Keys are loaded from Neuronova/config/bybit_credentials.yaml
+# which is gitignored. Generate at https://www.bybit.com/en/demo-trade/
+exchange:
+  id: bybit
+  credentials_file: "Neuronova/config/bybit_credentials.yaml"  # gitignored secrets file
+  demo: true                          # Bybit Demo Trading mode (NOT testnet/sandbox)
+  options:
+    defaultType: linear               # USDT perpetual contracts

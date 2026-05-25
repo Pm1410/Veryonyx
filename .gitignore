@@ -27,3 +27,8 @@ logs/
 # IDE
 .vscode/
 .idea/
+
+# Paper trading credentials - never commit
+Neuronova/config/bybit_credentials.yaml
+Neuronova/config/.secrets.yaml
+*.credentials.yaml

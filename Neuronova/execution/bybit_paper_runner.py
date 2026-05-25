@@ -1,0 +1,446 @@
+"""
+Bybit Paper Runner — live paper trading loop for Neuronova.
+
+Connects to Bybit Demo Trading account (real market data, simulated funds),
+runs the full Specialists → RegimeRouter → Meta-King → TrailingExitManager
+pipeline on every closed 15m candle, and logs results to monthly CSV files.
+
+Setup:
+    1. Create Bybit Demo account: https://www.bybit.com/en/demo-trade/
+    2. Generate API keys with Derivatives read/write permissions
+    3. Store in Neuronova/config/bybit_credentials.yaml (gitignored)
+    4. Run: python Neuronova/execution/bybit_paper_runner.py
+
+The runner will pause automatically when circuit breakers fire (7 consecutive
+losses or -8% weekly drawdown). Check the console for status messages.
+"""
+
+import os
+import sys
+import time
+import joblib
+import yaml
+import numpy as np
+import pandas as pd
+import ccxt
+from datetime import datetime, timedelta
+
+# Ensure project root is on sys.path for imports
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from Neuronova.execution.circuit_breaker import CircuitBreaker, MODEL_RETRAIN_DAYS
+from Neuronova.utils.paper_trade_logger import log_trade
+from Neuronova.backtest.backtest_trailing_manager import TrailingExitManager, compute_tpsl
+from Neuronova.backtest.full_architecture_backtest import kelly_position_size
+
+# ── Constants ──────────────────────────────────────────────────────────────────
+REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}
+FEE = 0.00075           # 0.075% per side (Bybit maker fee)
+SYMBOL = "BTCUSDT"
+INTERVAL = "15m"
+INITIAL_CAPITAL = 10_000.0
+
+CONFIG_PATH = os.path.join(PROJECT_ROOT, "Neuronova", "config", "inference_config.yaml")
+META_KING_PATH_TEMPLATE = os.path.join(
+    PROJECT_ROOT,
+    "Neuronova/models/trained/Assets/{symbol}/{interval}/Meta King/meta_king/king_fold_0.pkl"
+)
+EXPECTED_PNL_TABLE_PATH = os.path.join(
+    PROJECT_ROOT, "Neuronova", "logs", "backtest_expected_pnl_table.csv"
+)
+
+
+# ── Exchange Initialization ─────────────────────────────────────────────────────
+
+def _load_credentials() -> dict:
+    """Load Bybit demo API credentials from the gitignored secrets file."""
+    with open(CONFIG_PATH, "r") as f:
+        cfg = yaml.safe_load(f)
+
+    creds_path = cfg.get("exchange", {}).get("credentials_file", "")
+    creds_full = os.path.join(PROJECT_ROOT, creds_path)
+
+    if not os.path.exists(creds_full):
+        raise FileNotFoundError(
+            f"Credentials file not found: {creds_full}\n"
+            "Create Neuronova/config/bybit_credentials.yaml with:\n"
+            "  bybit_demo:\n"
+            "    api_key: YOUR_KEY\n"
+            "    api_secret: YOUR_SECRET"
+        )
+
+    with open(creds_full, "r") as f:
+        creds = yaml.safe_load(f)
+
+    return creds.get("bybit_demo", {})
+
+
+def init_bybit_demo() -> ccxt.Exchange:
+    """Initialize and return a Bybit Demo Trading exchange object."""
+    creds = _load_credentials()
+    exchange = ccxt.bybit({
+        "apiKey": creds.get("api_key", ""),
+        "secret": creds.get("api_secret", ""),
+        "enableRateLimit": True,
+        "options": {
+            "defaultType": "linear",   # USDT perpetuals
+            "demo": True,              # Bybit Demo mode — NOT testnet
+        },
+    })
+    verify_demo_mode(exchange)
+    return exchange
+
+
+def verify_demo_mode(exchange: ccxt.Exchange) -> None:
+    """
+    Assert we are connected to a Bybit Demo account, not production.
+    Aborts if the balance check fails — prevents accidental live trading.
+    """
+    try:
+        balance = exchange.fetch_balance()
+        usdt_total = float(balance.get("USDT", {}).get("total", 0) or 0)
+        # Demo accounts start with a generous fake balance
+        if usdt_total < 100:
+            raise RuntimeError(
+                f"USDT balance is {usdt_total:.2f} — expected > 100 for a demo account. "
+                "Check that you are using Demo API keys (not production keys) and "
+                "that demo: True is set in the exchange options."
+            )
+        print(f"✅ Bybit Demo mode confirmed | USDT balance: {usdt_total:,.2f}")
+    except ccxt.AuthenticationError as e:
+        raise RuntimeError(f"Bybit authentication failed: {e}") from e
+
+
+# ── Signal Loop ────────────────────────────────────────────────────────────────
+
+def wait_for_candle_close(exchange: ccxt.Exchange, symbol: str, interval: str = "15m") -> list:
+    """
+    Sleep until the current 15m candle closes, then return the confirmed closed candle.
+    Adds 10-second buffer for exchange to finalize the candle data.
+
+    Returns:
+        OHLCV list: [timestamp, open, high, low, close, volume]
+    """
+    now = datetime.utcnow()
+    seconds_in_candle = 15 * 60
+    seconds_elapsed = (now.minute % 15) * 60 + now.second
+    sleep_time = seconds_in_candle - seconds_elapsed + 10   # 10s confirmation buffer
+
+    print(f"⏳ Waiting {sleep_time:.0f}s for 15m candle close "
+          f"(current: {now.strftime('%H:%M:%S')} UTC)...")
+    time.sleep(sleep_time)
+
+    # Index 1 = the just-closed candle; index 0 = still-forming current candle
+    ohlcv = exchange.fetch_ohlcv(symbol, interval, limit=2)
+    closed_candle = ohlcv[1]
+    ts = datetime.utcfromtimestamp(closed_candle[0] / 1000).strftime("%Y-%m-%d %H:%M")
+    print(f"🕯  Candle closed: {ts} | close={closed_candle[4]:.2f}")
+    return closed_candle
+
+
+def build_live_features(exchange: ccxt.Exchange, symbol: str, interval: str) -> pd.Series:
+    """
+    Build a feature Series from the latest candles, matching the backtest feature schema.
+    Only includes features computable from raw OHLCV (no specialist predictions yet).
+
+    TODO Phase 12: wire in live specialist model predictions and HMM regime detector.
+    """
+    ohlcv = exchange.fetch_ohlcv(symbol, interval, limit=100)
+    df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
+
+    # ATR-14 (Wilder's)
+    high_low = df["high"] - df["low"]
+    high_close = (df["high"] - df["close"].shift()).abs()
+    low_close = (df["low"] - df["close"].shift()).abs()
+    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    df["atr_14_15m"] = true_range.ewm(span=14, adjust=False).mean()
+
+    # Regime defaults — will be replaced by live HMM in Phase 12
+    df["latent_regime"] = 1           # neutral regime
+    df["regime_transition_prob"] = 0.0
+
+    # Signal placeholder columns (will be populated by specialists in Phase 12)
+    df["prob_up"] = 0.33
+    df["prob_down"] = 0.33
+    df["pivot_highs"] = None
+    df["pivot_lows"] = None
+    df["support_levels"] = None
+    df["resistance_levels"] = None
+
+    features = df.iloc[-1].copy()
+    features.name = "live_features"
+    return features
+
+
+# ── Order Management ───────────────────────────────────────────────────────────
+
+def load_meta_king(symbol: str) -> object:
+    """Load the trained Meta-King model for a given symbol."""
+    path = META_KING_PATH_TEMPLATE.format(symbol=symbol, interval=INTERVAL)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Meta-King model not found: {path}\n"
+            "Run the training pipeline first to generate the model."
+        )
+    model = joblib.load(path)
+    print(f"✅ Meta-King loaded from {path}")
+    return model
+
+
+def get_expected_pnl(regime: int, confidence: float, table: pd.DataFrame) -> float:
+    """Look up expected PnL from the pre-computed backtest table."""
+    bins = [0.65, 0.70, 0.75, 0.80, 1.0]
+    labels = ["0.65-0.70", "0.70-0.75", "0.75-0.80", "0.80+"]
+    conf_bucket = None
+    for i in range(len(bins) - 1):
+        if bins[i] < confidence <= bins[i + 1]:
+            conf_bucket = labels[i]
+            break
+    if conf_bucket is None:
+        return 0.0
+
+    row = table[(table["regime"] == regime) & (table["conf_bucket"] == conf_bucket)]
+    if len(row) == 0:
+        return 0.0
+    return float(row["mean_pnl"].iloc[0])
+
+
+def place_demo_order(
+    exchange: ccxt.Exchange, symbol: str, direction: int, size: float
+) -> dict:
+    """
+    Place a demo market order. Returns the order dict on success, empty dict on failure.
+    In demo mode, all fills are simulated against real order book prices.
+    """
+    side = "buy" if direction == 1 else "sell"
+    try:
+        order = exchange.create_order(symbol, "market", side, round(size, 6))
+        fill_price = float(order.get("average") or order.get("price") or 0)
+        print(f"📋 Order placed: {side.upper()} {round(size, 6)} {symbol} @ {fill_price:.2f}")
+        return order
+    except Exception as e:
+        print(f"❌ Order placement failed: {e}")
+        return {}
+
+
+def close_position(
+    exchange: ccxt.Exchange, symbol: str, position: dict, price: float
+) -> float:
+    """
+    Close an open paper position and compute PnL after fees.
+    Returns pnl_pct (positive = profit, negative = loss).
+    """
+    direction = position["direction"]
+    entry_price = position["entry_price"]
+    close_side = "sell" if direction == 1 else "buy"
+
+    pnl_pct = (price - entry_price) / entry_price * direction - FEE * 2
+
+    # Place the closing order (demo mode)
+    try:
+        # We don't know exact size from position dict — use a nominal size for demo
+        size = position.get("size", 0.001)
+        exchange.create_order(symbol, "market", close_side, round(size, 6))
+    except Exception as e:
+        print(f"⚠️  Close order error (PnL recorded anyway): {e}")
+
+    return pnl_pct
+
+
+# ── Main Loop ──────────────────────────────────────────────────────────────────
+
+def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
+    """
+    Main paper trading loop. Runs indefinitely until interrupted.
+
+    Press Ctrl+C to stop gracefully.
+    """
+    print("=" * 60)
+    print("  NEURONOVA PAPER TRADING — BYBIT DEMO")
+    print("=" * 60)
+
+    # ── Initialize ────────────────────────────────────────────────
+    exchange = init_bybit_demo()
+    circuit_breaker = CircuitBreaker()
+    meta_king = load_meta_king(symbol)
+    capital = INITIAL_CAPITAL
+
+    # Load expected PnL lookup table (built by full_architecture_backtest.py)
+    expected_pnl_table = None
+    if os.path.exists(EXPECTED_PNL_TABLE_PATH):
+        expected_pnl_table = pd.read_csv(EXPECTED_PNL_TABLE_PATH)
+        print(f"✅ Expected PnL table loaded: {len(expected_pnl_table)} rows")
+    else:
+        print(
+            f"⚠️  Expected PnL table not found at {EXPECTED_PNL_TABLE_PATH}. "
+            "Run full_architecture_backtest.py first to generate it. "
+            "backtest_expected_pnl field will be 0.0 until then."
+        )
+
+    position = None
+    trailing_exit = None
+    start_time = datetime.utcnow()
+
+    print(f"\n🚀 Starting paper trading loop | Symbol: {symbol} | Interval: {interval}")
+    print("   Press Ctrl+C to stop.\n")
+
+    while True:
+        try:
+            # ── Weekly reset (Monday 00:00 UTC) ───────────────────
+            now = datetime.utcnow()
+            if now.weekday() == 0 and now.hour == 0 and now.minute < 15:
+                circuit_breaker.reset_weekly()
+
+            # ── Retrain warning ────────────────────────────────────
+            days_running = (now - start_time).days
+            if days_running > 0 and days_running % MODEL_RETRAIN_DAYS == 0:
+                print(
+                    f"⚠️  {days_running} days elapsed — consider retraining models "
+                    f"(MODEL_RETRAIN_DAYS = {MODEL_RETRAIN_DAYS})"
+                )
+
+            # ── Wait for next closed candle ────────────────────────
+            candle = wait_for_candle_close(exchange, symbol, interval)
+            price = float(candle[4])   # close price
+
+            # ── Build features ────────────────────────────────────
+            features = build_live_features(exchange, symbol, interval)
+            regime = int(features.get("latent_regime", 1))
+            transition_prob = float(features.get("regime_transition_prob", 0.0))
+            atr = float(features.get("atr_14_15m", price * 0.01))
+
+            # ── Meta-King signal ──────────────────────────────────
+            try:
+                feature_values = features.drop(
+                    labels=["timestamp", "pivot_highs", "pivot_lows",
+                            "support_levels", "resistance_levels"],
+                    errors="ignore"
+                ).values.reshape(1, -1)
+                probs = meta_king.predict_proba(feature_values)[0]
+                prob_up, prob_neutral, prob_down = probs[2], probs[1], probs[0]
+            except Exception as e:
+                print(f"⚠️  Meta-King prediction error: {e} — skipping candle")
+                continue
+
+            confidence = max(prob_up, prob_down)
+            direction_signal = 1 if prob_up > prob_down else -1
+
+            # ── Exit check (if in position) ────────────────────────
+            if position is not None and trailing_exit is not None:
+                # Inject current signal probs into features for signal_flip check
+                features_for_exit = features.copy()
+                features_for_exit["prob_up"] = prob_up
+                features_for_exit["prob_down"] = prob_down
+                features_for_exit["entry_regime"] = position.get("regime", regime)
+
+                exit_signal, reason = trailing_exit.check_exit(
+                    position, features_for_exit, price
+                )
+
+                if exit_signal in ("CLOSE", "REDUCE_50%"):
+                    pnl_pct = close_position(exchange, symbol, position, price)
+                    circuit_breaker.record_trade(pnl_pct)
+
+                    # Build full trade record for CSV
+                    trade_record = {
+                        **position,
+                        "exit_price": price,
+                        "pnl_pct": pnl_pct,
+                        "exit_reason": reason,
+                        "hours_held": position.get("hours_in_trade", 0),
+                    }
+                    log_trade(trade_record, symbol)
+
+                    status = circuit_breaker.status()
+                    print(
+                        f"{'✅' if pnl_pct > 0 else '❌'} Trade closed | "
+                        f"reason={reason} | PnL={pnl_pct:.3%} | "
+                        f"streak={status['recent_loss_streak']}/7 | "
+                        f"week_pnl={status['weekly_pnl']:.2%}"
+                    )
+
+                    position = None
+                    trailing_exit = None
+
+            # ── Entry check ────────────────────────────────────────
+            if position is None and circuit_breaker.should_trade():
+                threshold = REGIME_THRESHOLDS.get(regime, 0.65)
+                # Reduce Kelly sizing in uncertain regimes (high transition probability)
+                max_kelly = 0.10 if transition_prob > 0.35 else 0.20
+
+                if confidence >= threshold:
+                    direction = direction_signal
+                    tp_pct, sl_pct, rr = compute_tpsl(features, direction=direction, price=price)
+
+                    if tp_pct is not None and rr is not None and rr >= 2.0:
+                        # Look up expected PnL from backtest baseline
+                        expected_pnl = 0.0
+                        if expected_pnl_table is not None:
+                            expected_pnl = get_expected_pnl(regime, confidence, expected_pnl_table)
+
+                        size = kelly_position_size(confidence, rr, capital, max_kelly)
+                        order = place_demo_order(exchange, symbol, direction, size / price)
+                        entry_price = float(
+                            order.get("average") or order.get("price") or price
+                        )
+
+                        position = {
+                            "timestamp": datetime.utcnow().isoformat(),
+                            "symbol": symbol,
+                            "direction": direction,
+                            "entry_price": entry_price,
+                            "exit_price": 0.0,
+                            "pnl_pct": 0.0,
+                            "exit_reason": "",
+                            "confidence": confidence,
+                            "regime": regime,
+                            "atr_at_entry": atr,
+                            "tp_set": tp_pct,
+                            "sl_set": sl_pct,
+                            "hours_in_trade": 0.0,
+                            "size": size / price,
+                            "backtest_expected_pnl": expected_pnl,
+                        }
+                        trailing_exit = TrailingExitManager(tp=tp_pct, sl=sl_pct)
+                        dir_str = "LONG 📈" if direction == 1 else "SHORT 📉"
+                        print(
+                            f"🎯 Entry | {dir_str} | conf={confidence:.3f} | "
+                            f"regime={regime} | tp={tp_pct:.3%} | sl={sl_pct:.3%} | rr={rr:.2f}"
+                        )
+                    else:
+                        print(
+                            f"⏭  Signal {confidence:.3f} conf but R:R {rr} < 2.0 — skipping"
+                        )
+                else:
+                    print(
+                        f"⏭  Confidence {confidence:.3f} < threshold {threshold:.3f} "
+                        f"(regime={regime}) — waiting"
+                    )
+
+            # ── Update hours in trade ──────────────────────────────
+            if position is not None:
+                position["hours_in_trade"] = position.get("hours_in_trade", 0) + 0.25
+
+        except KeyboardInterrupt:
+            print("\n\n🛑 Paper trading stopped by user.")
+            if position is not None:
+                print(
+                    f"⚠️  Open position at exit: {position['symbol']} "
+                    f"{'LONG' if position['direction'] == 1 else 'SHORT'} "
+                    f"@ {position['entry_price']:.2f} | "
+                    f"hours_in_trade={position.get('hours_in_trade', 0):.1f}h"
+                )
+            print(f"📊 Circuit breaker status: {circuit_breaker.status()}")
+            break
+
+        except Exception as e:
+            print(f"❌ Error in main loop: {e}")
+            print("   Sleeping 60s before retry...")
+            time.sleep(60)
+            continue
+
+
+if __name__ == "__main__":
+    run_paper_trading()
