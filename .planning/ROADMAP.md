@@ -77,6 +77,16 @@ Plans:
 - [ ] Implement Specialist Council Streamlining & Regime Router [.planning/phases/09-honest-architecture-for-max-profit/09-02-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/09-honest-architecture-for-max-profit/09-02-PLAN.md)
 - [ ] Implement Meta-King Calibration, Walk-Forward Validation, & Exit Management [.planning/phases/09-honest-architecture-for-max-profit/09-03-PLAN.md](file:///home/prateek/Code/personal/Veryonyx/.planning/phases/09-honest-architecture-for-max-profit/09-03-PLAN.md)
 
+### Phase 10: Full Architecture Backtest and Dynamic TPSL
+
+**Goal:** [To be planned]
+**Requirements**: TBD
+**Depends on:** Phase 9
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 10 to break down)
+
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
