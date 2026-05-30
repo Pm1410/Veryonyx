@@ -35,6 +35,9 @@ from Neuronova.utils.paper_trade_logger import log_trade
 from Neuronova.backtest.backtest_trailing_manager import TrailingExitManager, compute_tpsl
 from Neuronova.backtest.full_architecture_backtest import kelly_position_size
 
+from Neuronova.execution.specialist_council import SpecialistCouncil
+from Neuronova.execution.live_features import build_live_feature_row, get_all_predictions_safe
+
 # ── Constants ──────────────────────────────────────────────────────────────────
 REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}
 FEE = 0.00075           # 0.075% per side (Bybit maker fee)
@@ -172,13 +175,15 @@ def verify_demo_mode(exchange: ccxt.Exchange) -> None:
 
 # ── Signal Loop ────────────────────────────────────────────────────────────────
 
-def wait_for_candle_close(exchange: ccxt.Exchange, symbol: str, interval: str = "15m") -> list:
+def wait_for_candle_close(
+    exchange: ccxt.Exchange, symbol: str, interval: str = "15m"
+) -> tuple[list, list]:
     """
-    Sleep until the current 15m candle closes, then return the confirmed closed candle.
+    Sleep until the current 15m candle closes, then return (prev_candle, current_candle).
     Adds 10-second buffer for exchange to finalize the candle data.
 
     Returns:
-        OHLCV list: [timestamp, open, high, low, close, volume]
+        (prev_candle, current_candle) — each is [timestamp, open, high, low, close, volume]
     """
     now = datetime.utcnow()
     seconds_in_candle = 15 * 60
@@ -189,61 +194,59 @@ def wait_for_candle_close(exchange: ccxt.Exchange, symbol: str, interval: str = 
           f"(current: {now.strftime('%H:%M:%S')} UTC)...")
     time.sleep(sleep_time)
 
-    # Index 1 = the just-closed candle; index 0 = still-forming current candle
-    ohlcv = exchange.fetch_ohlcv(symbol, interval, limit=2)
-    closed_candle = ohlcv[1]
-    ts = datetime.utcfromtimestamp(closed_candle[0] / 1000).strftime("%Y-%m-%d %H:%M")
-    print(f"🕯  Candle closed: {ts} | close={closed_candle[4]:.2f}")
-    return closed_candle
+    # Fetch 3 candles: index 0 = still forming, index 1 = prev closed, index 2 = current closed
+    ohlcv = exchange.fetch_ohlcv(symbol, interval, limit=3)
+    prev_candle    = ohlcv[1]   # previous confirmed-closed candle
+    current_candle = ohlcv[2]   # just-closed candle
+
+    ts = datetime.utcfromtimestamp(current_candle[0] / 1000).strftime("%Y-%m-%d %H:%M")
+    print(f"🕯  Candle closed: {ts} | close={current_candle[4]:.2f} | prev_close={prev_candle[4]:.2f}")
+    return prev_candle, current_candle
 
 
-def build_live_features(exchange: ccxt.Exchange, symbol: str, interval: str) -> pd.Series:
+def build_candle_context_block(
+    prev_candle: list, current_candle: list, features: dict
+) -> dict:
     """
-    Build a feature Series from the latest candles, matching the backtest feature schema.
-    Only includes features computable from raw OHLCV (no specialist predictions yet).
+    Builds 6 explicit scalars from prev+current candle and the current feature dict.
+    These are appended to df_features.iloc[-1] before specialist fan-out so every
+    specialist AND the King automatically sees regime + momentum context.
 
-    TODO Phase 12: wire in live specialist model predictions and HMM regime detector.
+    Args:
+        prev_candle:    [ts, open, high, low, close, volume] of the previous closed candle
+        current_candle: [ts, open, high, low, close, volume] of the just-closed candle
+        features:       df_features.iloc[-1].to_dict() (contains latent_regime etc.)
+
+    Returns:
+        dict of 6 scalar enrichment columns to merge into the feature row.
     """
-    ohlcv = exchange.fetch_ohlcv(symbol, interval, limit=100)
-    df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    _, prev_open, _, _, prev_close, _ = prev_candle
+    _, curr_open, _, _, curr_close, _ = current_candle
 
-    # ATR-14 (Wilder's)
-    high_low = df["high"] - df["low"]
-    high_close = (df["high"] - df["close"].shift()).abs()
-    low_close = (df["low"] - df["close"].shift()).abs()
-    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    df["atr_14_15m"] = true_range.ewm(span=14, adjust=False).mean()
+    prev_open  = float(prev_open)
+    prev_close = float(prev_close)
+    curr_open  = float(curr_open)
+    curr_close = float(curr_close)
 
-    # Regime defaults — will be replaced by live HMM in Phase 12
-    df["latent_regime"] = 1           # neutral regime
-    df["regime_transition_prob"] = 0.0
-
-    # Signal placeholder columns (will be populated by specialists in Phase 12)
-    df["prob_up"] = 0.33
-    df["prob_down"] = 0.33
-    df["pivot_highs"] = None
-    df["pivot_lows"] = None
-    df["support_levels"] = None
-    df["resistance_levels"] = None
-
-    features = df.iloc[-1].copy()
-    features.name = "live_features"
-    return features
+    return {
+        # Momentum / price gap between the two candles
+        "candle_gap_pct": (curr_close - prev_close) / prev_close if prev_close != 0 else 0.0,
+        # Conviction of the current candle (body size as fraction of open)
+        "candle_body_pct": abs(curr_close - curr_open) / curr_open if curr_open != 0 else 0.0,
+        # Direction of the current candle: +1 green, -1 red
+        "candle_direction": 1.0 if curr_close > curr_open else -1.0,
+        # Direction of the previous candle: +1 green, -1 red
+        "prev_candle_direction": 1.0 if prev_close > prev_open else -1.0,
+        # HMM regime from the current feature row (belt-and-suspenders alongside SSL embeddings)
+        "prev_latent_regime": float(features.get("latent_regime", 1)),
+        # Regime transition probability (uncertainty signal for the King)
+        "prev_transition_prob": float(features.get("regime_transition_prob", 0.0)),
+    }
 
 
 # ── Order Management ───────────────────────────────────────────────────────────
 
-def load_meta_king(symbol: str) -> object:
-    """Load the trained Meta-King model for a given symbol."""
-    path = META_KING_PATH_TEMPLATE.format(symbol=symbol, interval=INTERVAL)
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"Meta-King model not found: {path}\n"
-            "Run the training pipeline first to generate the model."
-        )
-    model = joblib.load(path)
-    print(f"✅ Meta-King loaded from {path}")
-    return model
+# (Meta-King is now loaded by SpecialistCouncil)
 
 
 def get_expected_pnl(regime: int, confidence: float, table: pd.DataFrame) -> float:
@@ -341,7 +344,9 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     # ── Initialize ────────────────────────────────────────────────
     public_exchange, private_exchange = init_bybit_demo()
     circuit_breaker = CircuitBreaker()
-    meta_king = load_meta_king(symbol)
+    
+    # Load all models into RAM
+    council = SpecialistCouncil(symbol, interval)
     capital = INITIAL_CAPITAL
 
     # Load expected PnL lookup table (built by full_architecture_backtest.py)
@@ -379,29 +384,78 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 )
 
             # ── Wait for next closed candle ────────────────────────
-            candle = wait_for_candle_close(public_exchange, symbol, interval)
-            price = float(candle[4])   # close price
+            t_loop_start = time.perf_counter()
+            prev_candle, current_candle = wait_for_candle_close(
+                public_exchange, symbol, interval
+            )
+            price = float(current_candle[4])   # close price of just-closed candle
 
             # ── Build features ────────────────────────────────────
-            features = build_live_features(public_exchange, symbol, interval)
-            regime = int(features.get("latent_regime", 1))
-            transition_prob = float(features.get("regime_transition_prob", 0.0))
-            atr = float(features.get("atr_14_15m", price * 0.01))
-
-            # ── Meta-King signal ──────────────────────────────────
+            # Statelessly rebuild features from latest 200 candles
+            t1 = time.perf_counter()
             try:
-                feature_values = features.drop(
-                    labels=["timestamp", "pivot_highs", "pivot_lows",
-                            "support_levels", "resistance_levels"],
-                    errors="ignore"
-                ).values.reshape(1, -1)
-                probs = meta_king.predict_proba(feature_values)[0]
-                prob_up, prob_neutral, prob_down = probs[2], probs[1], probs[0]
+                df_features = build_live_feature_row(
+                    public_exchange, symbol, council, interval
+                )
+                features = df_features.iloc[-1].to_dict()
+
+                # Enrich the final row with the candle context block BEFORE fan-out
+                # so every specialist and the King automatically see regime + momentum
+                ctx_block = build_candle_context_block(
+                    prev_candle, current_candle, features
+                )
+                for col, val in ctx_block.items():
+                    df_features.loc[df_features.index[-1], col] = val
+                features.update(ctx_block)   # keep local dict in sync
+
+                # ── Parallel specialist fan-out (ThreadPool) ──────
+                t2 = time.perf_counter()
+                meta_row, failed_specialists = get_all_predictions_safe(
+                    council, df_features
+                )
+                if meta_row is None:
+                    print("⚠️  Too many specialist failures — skipping candle")
+                    continue
+
+                t3 = time.perf_counter()
+
+            except Exception as e:
+                print(f"⚠️  Feature extraction error: {e} — skipping candle")
+                continue
+
+            regime          = int(features.get("latent_regime", 1))
+            transition_prob = float(features.get("regime_transition_prob", 0.0))
+            atr             = float(features.get("atr_14_15m", price * 0.01))
+
+            # ── Multi-Fold Meta-King signal ────────────────────────
+            # Average predict_proba() across all 4 King folds for a smoother
+            # consensus probability than any single fold
+            try:
+                feature_values = pd.DataFrame([meta_row])[council.meta_features]
+                probs_list = [
+                    fold.predict_proba(feature_values)[0]
+                    for fold in council.meta_king_folds
+                ]
+                avg_probs = np.mean(probs_list, axis=0)
+                prob_up, prob_neutral, prob_down = avg_probs[2], avg_probs[1], avg_probs[0]
             except Exception as e:
                 print(f"⚠️  Meta-King prediction error: {e} — skipping candle")
                 continue
 
-            confidence = max(prob_up, prob_down)
+            t4 = time.perf_counter()
+
+            # Per-candle latency breakdown
+            feat_ms  = (t2 - t1) * 1000
+            spec_ms  = (t3 - t2) * 1000
+            king_ms  = (t4 - t3) * 1000
+            total_ms = (t4 - t_loop_start) * 1000
+            print(
+                f"⏱  Inference | features={feat_ms:.0f}ms | "
+                f"specialists={spec_ms:.0f}ms | king={king_ms:.0f}ms | "
+                f"total={total_ms:.0f}ms"
+            )
+
+            confidence       = max(prob_up, prob_down)
             direction_signal = 1 if prob_up > prob_down else -1
 
             # ── Exit check (if in position) ────────────────────────
