@@ -77,6 +77,7 @@ Recent decisions affecting current work:
 - Phase 11 added: Paper Trading with BYBIT account
 - Phase 12 added: Live Feature Extraction Pipeline
 - Phase 13 added: Low-Latency Inference & Execution Engine
+- Phase 14 added: Interactive Trading Dashboard - Real-Time Trade Monitoring, Control Center & Retraining Hub
 
 ### Pending Todos
 

@@ -179,6 +179,16 @@ Plans:
 Plans:
 - [x] 13-01: Low-Latency Inference Engine (multi-fold King, ThreadPool specialists, candle context block)
 
+### Phase 14: Interactive Trading Dashboard - Real-Time Trade Monitoring, Control Center & Retraining Hub
+
+**Goal:** [To be planned]
+**Requirements**: TBD
+**Depends on:** Phase 13
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 14 to break down)
+
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
