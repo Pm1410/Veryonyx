@@ -148,6 +148,37 @@ Plans:
 - [ ] Bybit demo config + expected PnL lookup table builder → `11-02-PLAN.md`
 - [ ] Weekly KPI report with live-vs-backtest comparison and go/no-go gate → `11-03-PLAN.md`
 
+### Phase 12: Live Feature Extraction Pipeline
+
+**Goal:** [To be planned]
+**Requirements**: TBD
+**Depends on:** Phase 11
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 12 to break down)
+
+### Phase 13: Low-Latency Inference & Execution Engine
+
+**Goal:** Build the production-grade, real-time inference loop that is the beating heart of the live bot. On every closed 15m candle the system must: (1) inspect the previous and current candle for context, (2) fan out to all 10 specialist sub-models for soft predictions, (3) hand everything — raw features + soft preds — to Meta-King for a final directional decision, and (4) issue a BUY or SELL order (or hold) through the Bybit demo API. Exit logic is governed exclusively by the walk-forward-validated `TrailingExitManager` from `backtest/backtest_trailing_manager.py`.
+
+**Requirements**:
+- Candle-gated polling: wait for 15m candle close (+10 s buffer), read `previous_candle` and `current_candle` for momentum/gap context before running any model.
+- Specialist fan-out: call `SpecialistCouncil._load_all_specialists()` at startup; at inference time call `get_all_predictions_safe()` from `execution/live_features.py` to collect soft-pred dicts for all 10 specialists; tolerate up to 3 failures with neutral imputation.
+- Meta-King inference: build the `meta_row` (features + all specialist `{name}_prob_*` columns), align to `council.meta_features` exact column order, call `meta_king.predict_proba()` to produce `(prob_down, prob_neutral, prob_up)`.
+- Entry decision: apply regime-specific confidence thresholds (`REGIME_THRESHOLDS`) from `bybit_paper_runner.py`; if threshold met, compute TP/SL via `compute_tpsl()` from `backtest/backtest_trailing_manager.py`, check R:R ≥ 2.0, size via `kelly_position_size()` from `backtest/full_architecture_backtest.py`, then call `place_demo_order()` on Bybit demo API.
+- Exit management: on every candle for an open position, call `TrailingExitManager.check_exit()` — which implements: take-profit, stop-loss, trailing-stop (activates at 50% TP), regime-flip, 32h time-stop, and signal-flip exits. No RL agent in the exit path.
+- Circuit breakers: integrate `CircuitBreaker` from `execution/circuit_breaker.py` — pause on 7 consecutive SL hits or −8% weekly drawdown.
+- Logging: write every closed trade as 14-field CSV row via `utils/paper_trade_logger.py`; include `backtest_expected_pnl` from `logs/backtest_expected_pnl_table.csv`.
+- Script inventory integration: ensure Phase 13 does NOT duplicate logic from `execute_joint.py` (legacy RL/Dreamer execution — retired), `signal_to_order.py` (legacy simple order layer), `paper_trade.py` (legacy stub); the canonical runner is `bybit_paper_runner.py` which wires all the above together.
+- Performance targets: latency from candle-close to order-placed < 5 s on CPU; zero uncaught exceptions over a 24 h soak test.
+
+**Depends on:** Phase 12
+**Plans:** 1 plan | ✅ Complete
+
+Plans:
+- [x] 13-01: Low-Latency Inference Engine (multi-fold King, ThreadPool specialists, candle context block)
+
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
