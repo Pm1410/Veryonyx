@@ -90,6 +90,15 @@ class RewardShaper:
         decoded: torch.Tensor,
         raw_obs: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        is_1d = (latent.dim() == 1)
+        if is_1d:
+            latent = latent.unsqueeze(0)
+            action_logits = action_logits.unsqueeze(0)
+            next_latent = next_latent.unsqueeze(0)
+            decoded = decoded.unsqueeze(0)
+            if raw_obs is not None:
+                raw_obs = raw_obs.unsqueeze(0)
+
         batch_size = latent.shape[0]
         rewards = torch.zeros(batch_size, device=latent.device)
 
@@ -155,6 +164,9 @@ class RewardShaper:
         if self.clip_rewards:
             rewards = torch.clamp(rewards, -self.reward_clip_value, self.reward_clip_value)
         # print("[DEBUG] Decoded price diffs:", (next_price - current_price).abs().mean().item())
+
+        if is_1d:
+            rewards = rewards.squeeze(0)
 
         return rewards
 

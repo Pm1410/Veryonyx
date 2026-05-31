@@ -249,7 +249,7 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="👑 King Meta Backtest Parameter Sweeper")
-    parser.add_argument("--symbols", nargs="+", default=["ETHUSDT", "BTCUSDT", "SOLUSDT"],
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"],
                         help="List of symbols to sweep")
     parser.add_argument("--interval", type=str, default="15m",
                         help="Data interval")
@@ -301,13 +301,13 @@ if __name__ == "__main__":
     
     # Determine Stop Loss range
     if args.sl_list:
-        sl_range = args.sl_list
+        sl_range = [x/100 for x in args.sl_list]
     else:
         sl_range = np.arange(sl_start, sl_end + 1e-9, sl_step).tolist()
         
     # Determine Take Profit range
     if args.tp_list:
-        tp_range = args.tp_list
+        tp_range = [x/100 for x in args.tp_list]
     else:
         tp_range = np.arange(tp_start, tp_end + 1e-9, tp_step).tolist()
         

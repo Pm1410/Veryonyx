@@ -191,7 +191,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
 
     # === FINAL ENSEMBLE ===
     splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
-    models_dir = f"models/trained/{symbol}/{interval}/tabnet_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/tabnet_ensemble"
     os.makedirs(models_dir, exist_ok=True)
 
     oof_probs = np.zeros((len(X), 3))
@@ -239,12 +239,12 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    df_preds.to_csv(f"{pred_out_path}/tabnet_ensemble_oof.csv", index=False)
-    logging.info(f"✅ Saved TabNet OOF Predictions to {pred_out_path}/tabnet_ensemble_oof.csv")
+    df_preds.to_parquet(f"{pred_out_path}/tabnet_ensemble_oof.parquet", index=False)
+    logging.info(f"✅ Saved TabNet OOF Predictions to {pred_out_path}/tabnet_ensemble_oof.parquet")
 
     # Save feature column list for reproducible inference
     import json as _json
-    feat_meta_path = f"models/trained/{symbol}/{interval}/tabnet_ensemble/feature_cols.json"
+    feat_meta_path = f"models/trained/Assets/{symbol}/{interval}/Classical ML/tabnet_ensemble/feature_cols.json"
     with open(feat_meta_path, "w") as f:
         _json.dump(feature_cols, f)
     logging.info(f"✅ Saved feature column list → {feat_meta_path}")

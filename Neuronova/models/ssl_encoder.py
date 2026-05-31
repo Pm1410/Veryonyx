@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 
 class SSLTransformerEncoder(nn.Module):
-    def __init__(self, input_dim, model_dim=64, nhead=4, num_layers=2, latent_dim=22, sequence_len=None):
+    def __init__(self, input_dim, model_dim=64, nhead=4, num_layers=2, latent_dim=64, sequence_len=None):
         super().__init__()
         self.input_proj = nn.Linear(input_dim, model_dim)
 
@@ -40,7 +40,20 @@ class SSLTransformerEncoder(nn.Module):
 
 
 # === Utility loader for inference ===
-def load_ssl_encoder(path, input_dim=232, model_dim=64, nhead=4, num_layers=2, latent_dim=22, device="cpu"):
+def load_ssl_encoder(path, input_dim=250, model_dim=64, nhead=4, num_layers=2, latent_dim=64, device="cpu"):
+    state_dict = torch.load(path, map_location=device)
+    
+    # 🔧 Dynamically adapt to checkpoint latent_dim and input_dim to prevent mismatch crashes
+    if "fc_out.bias" in state_dict:
+        chk_latent_dim = state_dict["fc_out.bias"].shape[0]
+        if chk_latent_dim != latent_dim:
+            latent_dim = chk_latent_dim
+
+    if "input_proj.weight" in state_dict:
+        chk_input_dim = state_dict["input_proj.weight"].shape[1]
+        if chk_input_dim != input_dim:
+            input_dim = chk_input_dim
+
     model = SSLTransformerEncoder(
         input_dim=input_dim,
         model_dim=model_dim,
@@ -48,21 +61,32 @@ def load_ssl_encoder(path, input_dim=232, model_dim=64, nhead=4, num_layers=2, l
         num_layers=num_layers,
         latent_dim=latent_dim
     )
-    state_dict = torch.load(path, map_location=device)
     model.load_state_dict(state_dict)
     return model.to(device).eval()
-
-
+ 
+ 
 class FusionEncoder(nn.Module):
     def __init__(self, input_dim, output_dim=22):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(input_dim, 512),
+            nn.Linear(input_dim, 1024),
             nn.ReLU(),
+            nn.BatchNorm1d(1024),
+            nn.Dropout(0.1),
+            nn.Linear(1024, 512),
+            nn.ReLU(),
+            nn.BatchNorm1d(512),
+            nn.Dropout(0.1),
             nn.Linear(512, 128),
             nn.ReLU(),
-            nn.Linear(128, output_dim)
+            nn.Linear(128, output_dim),
         )
 
     def forward(self, x):
-        return self.net(x)
+        is_1d = x.ndim == 1
+        if is_1d:
+            x = x.unsqueeze(0)
+        res = self.net(x)
+        if is_1d:
+            res = res.squeeze(0)
+        return res

@@ -35,8 +35,8 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 🏷️  %(levelna
 
 # ── defaults ───────────────────────────────────────────────────────────────────
 TP_PCT   = 0.015   # 1.5% take-profit
-SL_PCT   = 0.010   # 1.0% stop-loss  (asymmetric → more neutral candles)
-HORIZON  = 40      # bars to look forward (~10 hours for 15m)
+SL_PCT   = 0.005   # 0.5% stop-loss
+HORIZON  = 120     # bars to look forward
 
 
 # ── core labeler ───────────────────────────────────────────────────────────────

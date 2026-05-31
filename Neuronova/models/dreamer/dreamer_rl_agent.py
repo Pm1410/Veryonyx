@@ -150,13 +150,15 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
     any_tf = next(iter(imagined_data[any_symbol]))
     imagined_dim = imagined_data[any_symbol][any_tf].shape[1]
 
-    total_input_dim = (real_feature_dim + imagined_dim) * len(real_data)
+    total_input_dim = env.observation_space.shape[0]
     _log.info(f"Fusion Encoder input dim: {total_input_dim}")
     
 
     # Create and load pretrained FusionEncoder
-    fusion_encoder = FusionEncoder(input_dim=total_input_dim).to(env.device)
-    fusion_path = "Neuronova/models/trained/fusion_encoder_weights.pth"
+    fusion_encoder = FusionEncoder(input_dim=total_input_dim, output_dim=22).to(env.device)
+    fusion_path = "Neuronova/models/trained/Assets/Global/Predictive Models/fusion_encoder/fusion_encoder_weights.pth"
+    if not os.path.exists(fusion_path):
+        fusion_path = "Neuronova/models/trained/fusion_encoder_weights.pth"
     if os.path.exists(fusion_path):
         fusion_encoder.load_state_dict(torch.load(fusion_path, map_location=env.device))
         _log.info("Loaded pretrained Fusion Encoder weights")
@@ -180,13 +182,25 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
 
     best_reward, best_epoch = -float('inf'), -1
 
+    import time
+    start_time = time.time()
+    max_duration_seconds = 600  # 10 minutes
+
     # Training Loop
     for epoch in range(epochs):
+        if time.time() - start_time > max_duration_seconds:
+            _log.warning("⏰ 10-minute training time limit reached! Forcefully ending epochs.")
+            break
+
         obs, _ = env.reset()
         _log.info(f"ENV RESET OBS SHAPE: {obs.shape}")
         done = False
         cumulative_loss = 0
         while not done:
+            if time.time() - start_time > max_duration_seconds:
+                _log.warning("⏰ 10-minute training time limit reached mid-epoch! Forcefully ending step loop.")
+                break
+
             # obs shape should be: (1, total_input_dim)
             obs_tensor = torch.tensor(obs, dtype=torch.float32, device=env.device)
             with torch.no_grad():

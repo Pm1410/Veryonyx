@@ -77,8 +77,8 @@ _log.info("🤖 PPO policy ready.")
 def generate_imagined_data(symbol: str, timeframe: str):
     input_csv = os.path.join(REAL_CSV_DIR, symbol, timeframe, "indicators_mtf.csv")
     input_parquet = os.path.join(REAL_CSV_DIR, symbol, timeframe, "indicators_mtf.parquet")
-    output_csv = os.path.join(OUTPUT_DIR, symbol, timeframe, "imagined_latents.csv")
-    os.makedirs(os.path.dirname(output_csv), exist_ok=True)
+    output_parquet = os.path.join(OUTPUT_DIR, symbol, timeframe, "imagined_pnl.parquet")
+    os.makedirs(os.path.dirname(output_parquet), exist_ok=True)
 
     if os.path.exists(input_parquet):
         df = pd.read_parquet(input_parquet)
@@ -88,19 +88,25 @@ def generate_imagined_data(symbol: str, timeframe: str):
         _log.error(f"❌ Missing input file: {input_csv} or {input_parquet}")
         return
 
-    df = df.select_dtypes(include=[np.number]).dropna()
-
+    # Keep timestamp for merging later
+    timestamps = df['timestamp'].values if 'timestamp' in df.columns else df.index.values if isinstance(df.index, pd.DatetimeIndex) else None
+    
+    df_features = df.select_dtypes(include=[np.number]).dropna()
+    
     # Adjust dimensions
-    current_dim = df.shape[1]
+    current_dim = df_features.shape[1]
     if current_dim > RAW_INPUT_DIM:
         _log.warning(f"⚠️ Trimming input features from {current_dim} to {RAW_INPUT_DIM}")
-        df = df.iloc[:, :RAW_INPUT_DIM]
+        df_features = df_features.iloc[:, :RAW_INPUT_DIM]
     elif current_dim < RAW_INPUT_DIM:
         _log.warning(f"⚠️ Padding input features from {current_dim} to {RAW_INPUT_DIM}")
         for i in range(RAW_INPUT_DIM - current_dim):
-            df[f"_pad_{i}"] = 0.0
+            df_features[f"_pad_{i}"] = 0.0
 
-    obs_data = df.values.astype(np.float32)[-ROLLS_PER_SYMBOL:]
+    # Process ALL rows for the RL pipeline to have full context
+    obs_data = df_features.values.astype(np.float32)
+    if timestamps is not None:
+        timestamps = timestamps[-len(obs_data):]
 
     # === Load SSL Encoder ===
     encoder = None
@@ -135,10 +141,14 @@ def generate_imagined_data(symbol: str, timeframe: str):
     world_model.eval()
     _log.info(f"🌍 Loaded World Model for {symbol}-{timeframe}")
 
-    # === Latent Rollouts ===
+    # === Latent Rollouts (Batched for speed) ===
     imagined_data = []
-    for obs in tqdm(obs_data, desc=f"🌌 Imagining {symbol}-{timeframe}", disable=not sys.stdout.isatty()):
-        obs_tensor = torch.tensor(obs, dtype=torch.float32).unsqueeze(0).to(DEVICE)
+    batch_size = 512
+    
+    for i in tqdm(range(0, len(obs_data), batch_size), desc=f"🌌 Imagining {symbol}-{timeframe}", disable=not sys.stdout.isatty()):
+        batch_obs = obs_data[i:i+batch_size]
+        obs_tensor = torch.tensor(batch_obs, dtype=torch.float32).to(DEVICE)
+        
         if USE_SSL_ENCODER:
             obs_tensor = obs_tensor.unsqueeze(1)
             with torch.no_grad():
@@ -150,25 +160,37 @@ def generate_imagined_data(symbol: str, timeframe: str):
             latent = world_model.encode(encoded)
             if isinstance(latent, tuple): latent = latent[0]
 
+        # Track initial feature_0 (assumed to be price/return)
+        with torch.no_grad():
+            initial_decoded = world_model.decode(latent)
+            if isinstance(initial_decoded, tuple): initial_decoded = initial_decoded[0]
+            initial_price = initial_decoded[:, 0]
+
         for _ in range(IMAGINE_HORIZON):
             with torch.no_grad():
                 latent_input = latent[0] if isinstance(latent, tuple) else latent
                 action, _, confidence = ppo_policy.sample_action(latent_input)
-                # Convert action to a one-hot action of length 3 before transition projection
                 action_one_hot = F.one_hot(action.long(), num_classes=3).float()
                 latent = world_model.transition(latent_input, action_one_hot)
                 if isinstance(latent, tuple): latent = latent[0]
-                decoded = world_model.decode(latent)
-                if isinstance(decoded, tuple): decoded = decoded[0]
-            decoded_np = decoded.squeeze(0).cpu().numpy()                       # Move decoded to CPU before numpy
-            confidence_np = confidence.cpu().item() if isinstance(confidence, torch.Tensor) else confidence
-            imagined_data.append(np.append(decoded_np, confidence_np))
+                
+        # Final step decoded
+        with torch.no_grad():
+            final_decoded = world_model.decode(latent)
+            if isinstance(final_decoded, tuple): final_decoded = final_decoded[0]
+            final_price = final_decoded[:, 0]
+            
+        # PnL is the difference between final imagined state and initial state
+        imagined_pnl_batch = (final_price - initial_price).detach().cpu().numpy()
+        imagined_data.extend(imagined_pnl_batch)
 
-    columns = [f"feature_{i}" for i in range(decoded.shape[-1])]
-    columns.append("confidence")
-    imagined_df = pd.DataFrame(imagined_data, columns=columns)
-    save_csv_data(imagined_df, output_csv)
-    _log.success(f"✅ Imagined {symbol}-{timeframe} → {output_csv}")
+    # Save to parquet with timestamps
+    imagined_df = pd.DataFrame({"imagined_pnl": imagined_data})
+    if timestamps is not None:
+        imagined_df["timestamp"] = timestamps
+    
+    imagined_df.to_parquet(output_parquet, index=False)
+    _log.success(f"✅ Imagined {symbol}-{timeframe} → {output_parquet}")
 
 # === CLI Entrypoint ===
 if __name__ == "__main__":

@@ -1,2 +1,0 @@
-final_balance,return_pct,num_trades,winrate,max_drawdown_pct,sharpe,sortino,profit_factor,calmar,underwater_pct,avg_net_pnl_pct,tp_exits,sl_exits,hold_exp_exits,total_slippage_cost,total_funding_cost,use_dynamic,tp_mult,sl_mult,symbol,interval,tp,sl,conf_min
-137888.83,1278.888,17079,79.03,2.506,76.812,112.6756,3.1399,510.3531,49.33,0.01537,13497,3579,3,1.487,0.2093,True,1.5,2.0,SOLUSDT,15m,0.015,0.005,0.6

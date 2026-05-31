@@ -20,7 +20,7 @@ logs/
 *.h5
 *.pt
 *.pth
-
+*.csv
 # OS
 .DS_Store
 
@@ -32,3 +32,16 @@ logs/
 Neuronova/config/bybit_credentials.yaml
 Neuronova/config/.secrets.yaml
 *.credentials.yaml
+
+.agent
+.planning
+.venv
+.pycache__
+catboost_info
+
+Neuronova/__pycache__
+Neuronova/catboost_info
+Neuronova/logs
+Neuronova/models/trained
+Neuronova/reporting
+Neuronova/test_agent

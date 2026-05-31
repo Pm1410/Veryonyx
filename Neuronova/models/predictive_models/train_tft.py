@@ -565,8 +565,14 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
 
     # === DEEP OOF ENSEMBLING ===
     splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=seq_len + 20)
-    models_dir = f"models/trained/{symbol}/{interval}/tft_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/tft_ensemble"
     os.makedirs(models_dir, exist_ok=True)
+    
+    # Save architecture params for live inference
+    best_params["input_dim"] = input_dim
+    best_params["seq_len"] = seq_len
+    with open(f"{models_dir}/tft_params.json", "w") as f:
+        json.dump(best_params, f, indent=4)
 
     oof_probs = np.zeros((len(X_seq), 3))
 
@@ -634,19 +640,19 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/tft_ensemble_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/tft_ensemble_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     logging.info(f"✅ Saved TFT OOF Predictions to {out_file}")
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Train TFT Classification Organism")
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--seq_len", type=int, default=30)
     parser.add_argument("--trials", type=int, default=1, help="Optuna trials (15 = balanced for TFT)")
-    parser.add_argument("--splits", type=int, default=1, help="Purged CV folds")
+    parser.add_argument("--splits", type=int, default=4, help="Purged CV folds (default 4)")
     args = parser.parse_args()
 
     for sym in args.symbols:

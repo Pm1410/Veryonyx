@@ -2,6 +2,7 @@ import os
 import logging
 import traceback
 from datetime import datetime
+import json
 
 import numpy as np
 import pandas as pd
@@ -233,7 +234,7 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
     logging.info(f"\n🚀 Forging Limit-Pushing Deep LSTM Organism ({encoder.upper()} features) for {symbol} {interval}")
 
     input_file = f"data/{symbol}/{interval}/labeled.parquet"
-    encoded_path = f"models/deep/ssl/encoder_{symbol}_{interval}_features.npy"
+    encoded_path = f"models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/encoder_{symbol}_{interval}_features.npy"
     if not os.path.exists(encoded_path):
         raise FileNotFoundError(f"❌ Encoded file not found: {encoded_path}")
         
@@ -315,12 +316,18 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
     splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=seq_len + 20)
     
-    models_dir = f"models/trained/{symbol}/{interval}/lstm_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/lstm_ensemble"
     os.makedirs(models_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X_seq), 3))
     valid_eval_indices = []
     trained_models = []
+
+    # Save architecture params for live inference
+    best_params["input_dim"] = X_seq.shape[2]
+    best_params["seq_len"] = seq_len
+    with open(f"{models_dir}/lstm_params.json", "w") as f:
+        json.dump(best_params, f, indent=4)
 
     for fold, (train_idx, eval_idx) in enumerate(splits):
         valid_eval_indices.extend(eval_idx)
@@ -378,8 +385,8 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/lstm_{encoder}_ensemble_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/lstm_{encoder}_ensemble_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     
     logging.info(f"✅ Saved OOF Probabilities mapping to temporal points to {out_file}")
     

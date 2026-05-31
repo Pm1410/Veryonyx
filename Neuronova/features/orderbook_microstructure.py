@@ -61,9 +61,9 @@ def extract_orderbook_features(orderbook_df: pd.DataFrame, depth: int = 10) -> p
 
             feature_rows.append({
                 "timestamp": ts,
-                "spread": spread,
+                "spread_proxy": spread,
                 "mid_price": mid_price,
-                "orderbook_imbalance": imbalance,
+                "volume_imbalance": imbalance,
                 "top3_vs_total_bid": top3_bid_pct,
                 "top3_vs_total_ask": top3_ask_pct,
                 "depth_concentration_bid": bid_concentration,
@@ -80,11 +80,11 @@ def extract_orderbook_features(orderbook_df: pd.DataFrame, depth: int = 10) -> p
     features_df = pd.DataFrame(feature_rows)
 
     if not features_df.empty:
-        features_df["imbalance_momentum"] = features_df["orderbook_imbalance"].diff().fillna(0)
+        features_df["imbalance_momentum"] = features_df["volume_imbalance"].diff().fillna(0)
         return features_df.set_index("timestamp").sort_index()
     else:
         return pd.DataFrame(columns=[
-            "spread", "mid_price", "orderbook_imbalance", "top3_vs_total_bid", "top3_vs_total_ask",
+            "spread_proxy", "mid_price", "volume_imbalance", "top3_vs_total_bid", "top3_vs_total_ask",
             "depth_concentration_bid", "depth_concentration_ask", "bid_skewness", "ask_skewness",
             "bid_liquidity_slope", "ask_liquidity_slope", "imbalance_momentum"
         ])

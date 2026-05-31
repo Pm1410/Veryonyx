@@ -1,8 +1,8 @@
 """
 🧬 Neuronova Royal Council Orchestrator
 Trains all predictive council models for all symbols in the optimal order,
-recycles system and VRAM resources after each stage, and runs RL as the final
-Execution Executive utilizing the Meta-King's consensus signal features.
+and recycles system and VRAM resources after each stage. Final execution is
+handled by a rule-based walk-forward exit manager, not RL.
 
 Usage:
     python Neuronova/models/train_all_models.py --symbols BTCUSDT ETHUSDT --interval 15m
@@ -32,11 +32,8 @@ BASE_MODELS = [
     ("LGBM",              ROOT / "classical_ml" / "train_lgbm.py"),
     ("XGBoost",           ROOT / "classical_ml" / "train_xgb.py"),
     ("CatBoost",          ROOT / "classical_ml" / "train_catboost.py"),
-    ("NGBoost",           ROOT / "classical_ml" / "train_ngboost.py"),
-    ("TabNet",            ROOT / "classical_ml" / "train_tabnet.py"),
     ("LSTM",              ROOT / "predictive_models" / "train_lstm.py"),
     ("Transformer",       ROOT / "predictive_models" / "train_transformer.py"),
-    ("Neural ODE",        ROOT / "predictive_models" / "train_neuralode_transformer.py"),
     ("TFT",               ROOT / "predictive_models" / "train_tft.py"),
 ]
 
@@ -46,9 +43,6 @@ DARWIN_MODEL  = ("Darwin Evolutionary", ROOT / "evolutionary" / "train_darwin.py
 
 # Stage 3: Meta-King Ensemble Aggregator (consumes all 16 prediction sets)
 META_MODEL = ("Meta King Ensemble", ROOT / "train_meta_model.py")
-
-# Stage 4: RL Execution Executive (final online optimizer leveraging Meta-King signals)
-RL_EXEC_MODEL = ("RL Execution Executive", ROOT / "market_intelligence" / "rl" / "train_ppo_agent.py")
 
 
 def recycle_resources():
@@ -89,7 +83,7 @@ def run_ssl_encoder(symbol, interval, neuronova_root):
         return False
 
     input_path  = str(Path(neuronova_root) / "data" / symbol / interval / "indicators_mtf.parquet")
-    output_path = str(Path(neuronova_root) / "models" / "trained" / "ssl" / f"{symbol}_{interval}_encoder.pth")
+    output_path = str(Path(neuronova_root) / "models" / "trained" / "Assets" / symbol / interval / "Representation Learning" / "ssl_encoder" / f"{symbol}_{interval}_encoder.pth")
     config_path = str(Path(neuronova_root) / "config" / "dreamer_config.yaml")
 
     cmd = [
@@ -171,25 +165,9 @@ def run_meta_king(symbol, interval):
     return run_command_subprocess(cmd, name)
 
 
-def run_rl_executive(symbol, interval):
-    """Train the final PPO RL execution executive utilizing Meta-King outputs."""
-    name, script = RL_EXEC_MODEL
-    if not script.exists():
-        print(f"  ⚠️ Skipping {name} — {script.name} not found.")
-        return False
-
-    cmd = [PYTHON, str(script), "--symbol", symbol]
-    print(f"\n{'='*60}")
-    print(f"  🤖 {name} | {symbol} {interval}")
-    print(f"  CMD: {' '.join(cmd)}")
-    print(f"{'='*60}")
-
-    return run_command_subprocess(cmd, name)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Neuronova Royal Council Master Orchestrator")
-    parser.add_argument("--symbols", nargs="+", default=["ETHUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--skip_ssl", action="store_true", help="Skip SSL pretraining")
     args = parser.parse_args()
@@ -226,10 +204,6 @@ if __name__ == "__main__":
         # --- Phase 3: Train Royal Meta King Consensus Aggregator ---
         ok_meta = run_meta_king(symbol, args.interval)
         results[symbol]["Meta King Ensemble"] = "✅" if ok_meta else "❌"
-
-        # --- Phase 4: Train RL Execution Executive with Meta-King features ---
-        ok_rl = run_rl_executive(symbol, args.interval)
-        results[symbol]["RL Execution Executive"] = "✅" if ok_rl else "❌"
 
     # === Orchestrator Summary ===
     total_elapsed = time.time() - total_start

@@ -34,8 +34,7 @@ EVAL_FREQ    = 20_000
 PATIENCE     = 5             # no-improvement patience for early-stop callback
 VAL_FRACTION = 0.15          # last 15% of data kept for evaluation
 
-MODEL_OUT_DIR = os.path.join(NEURONOVA_ROOT, 'models', 'trained', 'Global', 'rl')
-os.makedirs(MODEL_OUT_DIR, exist_ok=True)
+
 
 
 def make_env(df: pd.DataFrame, **env_kwargs):
@@ -52,9 +51,9 @@ def load_data(symbol: str) -> pd.DataFrame:
     df = pd.read_parquet(path)
     
     # Ingest Meta-King consensus signal as features
-    meta_path = os.path.join(NEURONOVA_ROOT, 'data', 'processed', symbol, TIMEFRAME, 'soft_preds', 'king_meta_oof.csv')
+    meta_path = os.path.join(NEURONOVA_ROOT, 'data', 'processed', symbol, TIMEFRAME, 'soft_preds', 'king_meta_oof.parquet')
     if os.path.exists(meta_path):
-        meta_df = pd.read_csv(meta_path)
+        meta_df = pd.read_parquet(meta_path)
         if 'timestamp' in meta_df.columns:
             meta_df['timestamp'] = pd.to_datetime(meta_df['timestamp'])
             if 'timestamp' in df.columns:
@@ -85,6 +84,9 @@ def train_symbol(symbol: str, args):
     print(f"{'='*60}")
 
     df = load_data(symbol)
+
+    MODEL_OUT_DIR = os.path.join(NEURONOVA_ROOT, 'models', 'trained', 'Assets', symbol, TIMEFRAME, 'Reinforcement Learning', 'ppo_agent')
+    os.makedirs(MODEL_OUT_DIR, exist_ok=True)
 
     # Train / eval split (time-aware — no shuffle)
     split_idx = int(len(df) * (1 - VAL_FRACTION))
@@ -171,7 +173,7 @@ def main():
             print(f"⚠ Skipping {sym}: {e}")
 
     print("\n🏁  All RL training complete.")
-    print(f"    Models in: {MODEL_OUT_DIR}")
+    
 
 
 if __name__ == '__main__':

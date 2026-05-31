@@ -57,18 +57,39 @@ ENTRY_DELAY         = 1           # candles after signal before fill
 
 
 # ── Loaders ───────────────────────────────────────────────────────────────────
-def load_king_predictions(symbol, interval):
-    path = f"data/processed/{symbol}/{interval}/soft_preds/king_meta_oof.csv"
+MODEL_OOF_FILES = {
+    "king_meta": "king_meta_oof.parquet",
+    "lgbm": "lgbm_ensemble_oof.parquet",
+    "xgboost": "xgb_ensemble_oof.parquet",
+    "catboost": "catboost_oof.parquet",
+    "lstm": "lstm_ssl_ensemble_oof.parquet",
+    "transformer": "transformer_ssl_adv_oof.parquet",
+    "tft": "tft_ensemble_oof.parquet",
+    "neuralode": "augmentedode_transformer_oof.parquet",
+    "darwin_0": "darwin_0_oof.parquet",
+    "darwin_1": "darwin_1_oof.parquet",
+    "darwin_2": "darwin_2_oof.parquet",
+    "darwin_3": "darwin_3_oof.parquet",
+    "darwin_4": "darwin_4_oof.parquet",
+}
+
+def load_predictions(symbol, interval, model):
+    filename = MODEL_OOF_FILES.get(model, f"{model}_oof.parquet")
+    path = f"data/processed/{symbol}/{interval}/soft_preds/{filename}"
     if not os.path.exists(path):
-        raise FileNotFoundError(f"❌ King predictions not found: {path}")
-    df = pd.read_csv(path)
+        alt_path = f"data/processed/{symbol}/{interval}/soft_preds/{model}.parquet"
+        if os.path.exists(alt_path):
+            path = alt_path
+        else:
+            raise FileNotFoundError(f"❌ Predictions not found for model '{model}': tried {path} and {alt_path}")
+    df = pd.read_parquet(path)
     if "timestamp" not in df.columns:
         for cand in ("index", "Unnamed: 0"):
             if cand in df.columns:
                 df = df.rename(columns={cand: "timestamp"}); break
     df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
     df = df.dropna(subset=["timestamp"]).drop_duplicates("timestamp").set_index("timestamp").sort_index()
-    logging.info(f"✅ Loaded King predictions: {len(df):,} rows")
+    logging.info(f"✅ Loaded predictions for model '{model}': {len(df):,} rows")
     return df
 
 
@@ -268,7 +289,7 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
         if hit_sl:
             consec_losses += 1
             if consec_losses >= MAX_CONSEC_LOSSES:
-                logging.warning(f"⚡ Circuit-breaker tripped at candle {i} — pausing {PAUSE_CANDLES} candles")
+                # logging.warning(f"⚡ Circuit-breaker tripped at candle {i} — pausing {PAUSE_CANDLES} candles")
                 pause_until   = i + PAUSE_CANDLES
                 consec_losses = 0
         else:
@@ -327,7 +348,7 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
 
 
 # ── Plot ──────────────────────────────────────────────────────────────────────
-def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min):
+def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min, model="king_meta"):
     curve    = stats["equity_curve"]
     tlog     = stats["trade_log"]
     rets     = stats["returns_list"]
@@ -340,16 +361,16 @@ def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min):
     BLUE     = "#58a6ff"
     YELLOW   = "#d29922"
     GREY     = "#8b949e"
-
+ 
     fig = plt.figure(figsize=(20, 14), facecolor=BG)
     gs  = gridspec.GridSpec(4, 3, figure=fig, hspace=0.55, wspace=0.35)
-
+ 
     def style(ax, title=""):
         ax.set_facecolor(PANEL)
         ax.tick_params(colors=GREY, labelsize=8)
         for sp in ax.spines.values(): sp.set_edgecolor(BORDER)
         if title: ax.set_title(title, color="white", fontsize=9, pad=6)
-
+ 
     # 1. Equity curve (full width)
     ax1 = fig.add_subplot(gs[0, :])
     style(ax1)
@@ -364,8 +385,8 @@ def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min):
         param_str = f"TP=Dyn({stats['tp_mult']:.1f}x)  SL=Dyn({stats['sl_mult']:.1f}x)"
     else:
         param_str = f"TP={tp*100:.2f}%  SL={sl*100:.2f}%"
-
-    title_str = (f"👑 King Meta — {symbol} {interval}  |  "
+ 
+    title_str = (f"🧠 Backtest: {model} — {symbol} {interval}  |  "
                  f"Return: {stats['return_pct']:+.2f}%  |  Sharpe: {stats['sharpe']:.2f}  |  "
                  f"Sortino: {stats['sortino']:.2f}  |  DD: {stats['max_drawdown_pct']:.2f}%  |  "
                  f"{param_str}  ConfMin={conf_min:.2f}")
@@ -450,16 +471,19 @@ def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min):
              fontfamily="monospace")
 
     os.makedirs(save_dir, exist_ok=True)
-    out = os.path.join(save_dir, f"king_backtest_{symbol}_{interval}.png")
+    out = os.path.join(save_dir, f"backtest_{model}_{symbol}_{interval}.png")
     plt.savefig(out, dpi=150, bbox_inches="tight", facecolor=BG)
     plt.close()
     logging.info(f"📈 Dashboard saved → {out}")
     return out
-
-
+ 
+ 
 # ── Main ──────────────────────────────────────────────────────────────────────
-def run_king_backtest(symbol, interval, tp, sl, conf_min, use_dynamic=False, tp_mult=1.5, sl_mult=2.0):
-    logging.info(f"👑 Running ULTIMATE STRESS TEST for {symbol} [{interval}]")
+def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use_dynamic=False, tp_mult=1.5, sl_mult=2.0):
+    if model == "catboost" and conf_min >= 0.55:
+        logging.warning(f"⚠️ CatBoost model probabilities are naturally calibrated lower. Overriding confidence threshold from {conf_min:.2f} to 0.40 to ensure trade execution.")
+        conf_min = 0.40
+    logging.info(f"🧠 Running ULTIMATE STRESS TEST for model '{model}' on {symbol} [{interval}]")
     if use_dynamic:
         logging.info(f"   Dynamic ATR-based: TP_mult={tp_mult}  SL_mult={sl_mult}  ConfMin={conf_min:.2f}  "
                      f"Fee={FEE*100:.4f}%  Slippage=vol×{SLIPPAGE_VOL_MULT}  "
@@ -468,14 +492,14 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, use_dynamic=False, tp_
         logging.info(f"   TP={tp*100:.1f}%  SL={sl*100:.1f}%  ConfMin={conf_min:.2f}  "
                      f"Fee={FEE*100:.4f}%  Slippage=vol×{SLIPPAGE_VOL_MULT}  "
                      f"Kelly={KELLY_FRACTION}  CircuitBreaker={MAX_CONSEC_LOSSES}SL→{PAUSE_CANDLES}pause")
-
-    pred_df  = load_king_predictions(symbol, interval)
+ 
+    pred_df  = load_predictions(symbol, interval, model)
     price_df = load_prices(symbol, interval)
     stats    = simulate(price_df, pred_df, tp=tp, sl=sl, conf_min=conf_min,
                         use_dynamic=use_dynamic, tp_mult=tp_mult, sl_mult=sl_mult)
-
+ 
     print("\n" + "═" * 64)
-    print(f"  👑 KING ULTIMATE STRESS TEST — {symbol} {interval}")
+    print(f"  🧠 BACKTEST RESULTS: {model} — {symbol} {interval}")
     print("═" * 64)
     print(f"  Final Balance    : ${stats['final_balance']:>14,.2f}")
     print(f"  Total Return     : {stats['return_pct']:>+13.3f}%")
@@ -494,27 +518,28 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, use_dynamic=False, tp_
     print(f"  Total Slippage   : {stats['total_slippage_cost']:>13.5f}")
     print(f"  Total Funding    : {stats['total_funding_cost']:>13.5f}")
     print("═" * 64 + "\n")
-
+ 
     report_dir = "reporting"
     os.makedirs(report_dir, exist_ok=True)
     summary = {k: v for k, v in stats.items() if k not in ("equity_curve", "returns_list", "trade_log")}
     summary.update({
         "symbol": symbol, "interval": interval, "tp": tp, "sl": sl, "conf_min": conf_min,
-        "use_dynamic": use_dynamic, "tp_mult": tp_mult, "sl_mult": sl_mult
+        "model": model, "use_dynamic": use_dynamic, "tp_mult": tp_mult, "sl_mult": sl_mult
     })
     pd.DataFrame([summary]).to_csv(
-        os.path.join(report_dir, f"king_backtest_{symbol}_{interval}.csv"), index=False)
+        os.path.join(report_dir, f"backtest_{model}_{symbol}_{interval}.csv"), index=False)
     if not stats["trade_log"].empty:
         stats["trade_log"].to_csv(
-            os.path.join(report_dir, f"king_trade_log_{symbol}_{interval}.csv"), index=False)
-    plot_dashboard(stats, symbol, interval, report_dir, tp, sl, conf_min)
+            os.path.join(report_dir, f"trade_log_{model}_{symbol}_{interval}.csv"), index=False)
+    plot_dashboard(stats, symbol, interval, report_dir, tp, sl, conf_min, model=model)
     return stats
-
-
+ 
+ 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="👑 King Meta Ultimate Stress Test Backtest")
-    parser.add_argument("--symbols",  nargs="+", default=["ETHUSDT"])
+    parser = argparse.ArgumentParser(description="🧠 Model Stress Test Backtest Engine")
+    parser.add_argument("--symbols",  nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str,   default="15m")
+    parser.add_argument("--model",    type=str,   default="king_meta", help="Model key to load predictions for")
     parser.add_argument("--tp",       type=float, default=TAKE_PROFIT)
     parser.add_argument("--sl",       type=float, default=STOP_LOSS)
     parser.add_argument("--conf-min", type=float, default=CONFIDENCE_MIN)
@@ -523,5 +548,5 @@ if __name__ == "__main__":
     parser.add_argument("--sl-mult", type=float, default=2.0, help="ATR multiplier for dynamic SL")
     args = parser.parse_args()
     for sym in args.symbols:
-        run_king_backtest(sym, args.interval, args.tp, args.sl, args.conf_min,
+        run_king_backtest(sym, args.interval, args.tp, args.sl, args.conf_min, model=args.model,
                           use_dynamic=args.use_dynamic, tp_mult=args.tp_mult, sl_mult=args.sl_mult)

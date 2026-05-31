@@ -95,7 +95,7 @@ def load_data(symbol: str, interval: str) -> Tuple[pd.DataFrame, pd.Series]:
     y = y.reindex(X.index)
     return X, y
 
-def train_lgbm_max_potential(symbol: str, interval: str, n_trials: int = 20, n_splits: int = 4):
+def train_lgbm_max_potential(symbol: str, interval: str, n_trials: int = 8, n_splits: int = 3):
     logging.info(f"\n🚀 Training High-Performance LightGBM Organism for {symbol} {interval}")
     try:
         X, y = load_data(symbol, interval)
@@ -115,7 +115,7 @@ def train_lgbm_max_potential(symbol: str, interval: str, n_trials: int = 20, n_s
             'num_class': 3,
             'learning_rate': trial.suggest_float('learning_rate', 0.001, 0.1, log=True),
             # Capped at 2500 — early stopping kills excess trees anyway, no need to init 1500
-            'n_estimators': trial.suggest_int('n_estimators', 250, 2500),
+            'n_estimators': trial.suggest_int('n_estimators', 200, 1500),
             'num_leaves': trial.suggest_int('num_leaves', 15, 127), # Expanded upper bound
             'max_depth': trial.suggest_int('max_depth', 3, 12),
             'min_child_samples': trial.suggest_int('min_child_samples', 20, 300), 
@@ -273,7 +273,7 @@ def train_lgbm_max_potential(symbol: str, interval: str, n_trials: int = 20, n_s
     logging.info(f"\n🧬 Top 20 Features driving the organism:\n{top_features.to_string(index=False)}")
 
     # Save models
-    model_dir = f"models/trained/{symbol}/{interval}/lgbm_ensemble"
+    model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/lgbm_ensemble"
     os.makedirs(model_dir, exist_ok=True)
     
     for i, m in enumerate(models):
@@ -292,16 +292,16 @@ def train_lgbm_max_potential(symbol: str, interval: str, n_trials: int = 20, n_s
     
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    df_preds_val.to_csv(f"{pred_out_path}/lgbm_ensemble_oof.csv", index=False)
-    logging.info(f"✅ Saved OOF Predictions to {pred_out_path}/lgbm_ensemble_oof.csv")
+    df_preds_val.to_parquet(f"{pred_out_path}/lgbm_ensemble_oof.parquet", index=False)
+    logging.info(f"✅ Saved OOF Predictions to {pred_out_path}/lgbm_ensemble_oof.parquet")
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--symbols", nargs='+', default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--trials", type=int, default=20, help="Optuna trials (sweet spot: 20)")
-    parser.add_argument("--splits", type=int, default=4, help="Purged CV folds (4 = best ROI)")
+    parser.add_argument("--trials", type=int, default=8, help="Optuna trials (fast: 8)")
+    parser.add_argument("--splits", type=int, default=3, help="Purged CV folds (fast: 3)")
     args = parser.parse_args()
 
     for sym in args.symbols:

@@ -19,7 +19,7 @@
 5. [Layer 1 — Representation Learning (SSL Pre-training)](#5-layer-1--representation-learning-ssl-pre-training)
 6. [Layer 2 — The Specialist Council (16 Forecasters)](#6-layer-2--the-specialist-council-16-forecasters)
 7. [Layer 3 — The Meta-King Commander](#7-layer-3--the-meta-king-commander)
-8. [Layer 4 — The Execution Executive (RL + Dreamer)](#8-layer-4--the-execution-executive-rl--dreamer)
+8. [Layer 4 — The Trailing Exit Manager (Rule-Based)](#8-layer-4--the-trailing-exit-manager-rule-based)
 9. [The Darwin Evolutionary Engine](#9-the-darwin-evolutionary-engine)
 10. [Labeling Strategy (Triple-Barrier Method)](#10-labeling-strategy-triple-barrier-method)
 11. [Training Order & Pipeline Orchestration](#11-training-order--pipeline-orchestration)
@@ -130,10 +130,10 @@ Build an autonomous, continuously learning crypto trading system that:
 ║  └───────────────────────────────┬─────────────────────────────────┘  ║
 ║                                  │                                    ║
 ║  ┌───────────────────────────────▼─────────────────────────────────┐  ║
-║  │  LAYER 4: EXECUTION EXECUTIVE                                   │  ║
-║  │  PPO RL Agent: reads Meta-King forecast + account state         │  ║
-║  │  Dreamer Actor: imagines trade outcomes before executing        │  ║
-║  │  OUTPUT: BUY / SELL / HOLD + position_size (Kelly-scaled)       │  ║
+║  │  LAYER 4: TRAILING EXIT MANAGER (Rule-Based)                    │  ║
+║  │  Replaces RL with deterministic, regime-aware exit logic        │  ║
+║  │  ATR-scaled TP/SL + Peak PnL trailing + Time Stops              │  ║
+║  │  OUTPUT: Trade execution & continuous position management       │  ║
 ║  └─────────────────────────────────────────────────────────────────┘  ║
 ╚═══════════════════════════════════════════════════════════════════════╝
 ```
@@ -151,8 +151,7 @@ Raw OHLCV (Binance API)
     → [5 Darwin elite agents]        [evolutionary fitness signals]
     → train_world_model.py           [Dreamer latent future state]
     → train_meta_model.py            [Meta-King final consensus]
-    → simulate_rl_env.py             [RL environment]
-    → train_rl_agent.py              [PPO policy]
+    → full_architecture_backtest.py  [Execution via TrailingExitManager]
     → backtest_king.py               [Stress-test validation]
     → execute_trade.py               [Live Binance execution]
 ```
@@ -169,7 +168,7 @@ All data is fetched **free** from Binance public REST API. No paid subscriptions
 # Symbols:   BTCUSDT, ETHUSDT, SOLUSDT
 # Interval:  15m (primary), 1h (MTF context), 4h (regime), 1d (macro)
 # History:   5+ years (~200,000 candles per symbol on 15m)
-# Storage:   data/raw/{symbol}/{interval}/ohlcv.parquet
+# Storage:   data/{symbol}/{interval}/raw.parquet
 ```
 
 ### 4.2 The 232 Multi-Timeframe Feature Set
@@ -605,159 +604,62 @@ signal             # int: +1 (up), 0 (neutral), -1 (down)
 
 ---
 
-## 8. LAYER 4 — THE EXECUTION EXECUTIVE (RL + DREAMER)
+## 8. LAYER 4 — THE TRAILING EXIT MANAGER (RULE-BASED)
 
-### 8.1 The Separation of Roles
-- **Meta-King**: Asks "Which direction will price move?"
-- **RL Agent**: Asks "Given that direction, should I trade RIGHT NOW given my account state?"
-- **Dreamer Actor**: Asks "What sequence of actions maximizes my PnL over the next 5 candles?"
+### 8.1 The "Honest Architecture" Paradigm Shift
+Historically, Layer 4 used a Deep Reinforcement Learning (PPO) agent and Dreamer World Model to execute trades. However, extensive walk-forward backtesting proved that RL execution was a bottleneck: it was sample-inefficient, prone to catastrophic forgetting, and diluted the raw edge of the Meta-King.
 
-### 8.2 PPO RL Agent
-**Script**: `models/reinforcement_learning/train_rl_agent.py`  
-**Environment**: `models/reinforcement_learning/simulate_rl_env.py`  
-**Library**: `stable-baselines3` (free, well-maintained)
+We have transitioned to the **Honest Architecture for Max Profit**, deprecating RL entirely. The Meta-King directly dictates the entry direction and confidence. Execution and position management are handled by a deterministic, rule-based `TrailingExitManager`.
 
-#### RL Observation Space (What the Agent Sees)
+### 8.2 The Execution Flow
+1. **The Meta-King Forecast**: Output is `prob_up` and `prob_down`.
+2. **Confidence Gate**: A trade is only considered if `max(prob_up, prob_down) >= REGIME_THRESHOLDS[latent_regime]` (typically ~0.65 to 0.72).
+3. **Dynamic TP/SL Targets**: Baseline ATR multipliers are assigned based on the HMM regime.
+4. **R:R Gate**: Trade is only executed if the structure-adjusted Reward-to-Risk ratio is >= 2.0.
+
+### 8.3 Regime-Aware TP/SL Multipliers
+**Script**: `backtest_trailing_manager.py`
+
+| Regime (HMM) | Market State | SL Multiplier | TP Multiplier | Logic |
+|---|---|---|---|---|
+| 0 | Crab (Consolidation) | 1.2x ATR | 2.8x ATR | Tight stops, modest targets |
+| 1 | Trending | 1.5x ATR | 3.5x ATR | Wider stops, let winners run |
+| 2 | Explosive (Fat Tails) | 2.0x ATR | 4.5x ATR | Widest stops to survive volatility |
+
+### 8.4 The Restructured Trailing Logic
+The `TrailingExitManager` continuously monitors the position and handles hard/soft exits to maximize alpha extraction without strangling winners prematurely.
+
 ```python
-observation = {
-    # Meta-King forecast (from Layer 3)
-    "meta_prob_up":       float,
-    "meta_prob_neutral":  float,
-    "meta_prob_down":     float,
-    "meta_confidence":    float,
+# Hard Exits (Guaranteed limits)
+if pnl >= self.tp: return "CLOSE", "take_profit"
+if pnl <= -self.sl: return "CLOSE", "stop_loss"
 
-    # Current account state
-    "position":           float,  # -1 (short), 0 (flat), +1 (long)
-    "unrealized_pnl":     float,  # current open trade PnL %
-    "available_capital":  float,  # free USDT as fraction of total
-    "consecutive_losses": int,    # how many SL hits in a row
+# Soft Exits (Dynamic management)
+# 1. Trailing Stop Activation: Only trail after 50% of the TP target is reached.
+trailing_activation_threshold = self.tp * 0.50
 
-    # Market context
-    "current_atr":        float,  # volatility proxy
-    "regime_state":       float,  # 0, 1, or 2 from HMM
-    "hours_in_trade":     float,  # time since entry
+# 2. Trail Floor: Trail at 40% of the peak PnL, giving the trade 60% room to breathe.
+trail_floor = self.peak_pnl * 0.40
+if pnl < trail_floor: return "CLOSE", "trailing_stop"
 
-    # Cost context
-    "estimated_fee":      float,  # fee at current position size
-    "funding_rate":       float,  # current Binance funding rate
-}
-# Total observation: 16 floats
+# 3. Time Stop: Close trades that haven't hit targets after 32 hours.
+if hours > 32 and abs(pnl) < self.sl * 0.3: return "CLOSE", "time_stop"
+
+# 4. Regime Flip: Close if market structure fundamentally changes (and we can secure half SL).
+if regime_now != entry_regime and pnl > self.sl * 0.5: return "CLOSE", "regime_flip"
 ```
 
-#### RL Action Space
+### 8.5 Kelly Criterion Position Sizing
+We size positions using a Kelly formula bounded by transition probabilities to protect capital during regime shifts.
+
 ```python
-# Discrete action space (5 actions):
-0: HOLD / DO NOTHING
-1: OPEN LONG (Kelly-sized position)
-2: OPEN SHORT (Kelly-sized position)
-3: CLOSE POSITION (take profit early)
-4: REDUCE POSITION SIZE by 50%
-```
-
-#### RL Reward Function
-```python
-# models/reinforcement_learning/simulate_rl_env.py
-def compute_reward(action, pnl, fees, drawdown, consecutive_losses):
-    reward = pnl                           # base: actual PnL %
-    reward -= fees * 3.0                   # heavy penalty for fees
-    reward -= drawdown * 2.0              # penalty for drawdown
-    reward -= consecutive_losses * 0.01   # streak penalty
-    
-    # Bonus for high-confidence correct trades
-    if meta_confidence > 0.75 and pnl > 0:
-        reward *= 1.5
-    
-    # Catastrophic penalty for blowing up
-    if account_value < initial_capital * 0.8:
-        reward -= 10.0
-    
-    return reward
-```
-
-#### RL Training Configuration
-```python
-from stable_baselines3 import PPO
-
-model = PPO(
-    "MlpPolicy",
-    env,
-    learning_rate=3e-4,
-    n_steps=2048,         # rollout buffer size
-    batch_size=64,
-    n_epochs=10,
-    gamma=0.99,           # discount factor
-    gae_lambda=0.95,      # GAE smoothing
-    clip_range=0.2,       # PPO clip
-    ent_coef=0.01,        # entropy bonus (encourages exploration)
-    vf_coef=0.5,
-    policy_kwargs={"net_arch": [128, 128, 64]},  # MLP hidden layers
-    device="cuda",
-    verbose=1
-)
-model.learn(total_timesteps=2_000_000)
-# VRAM: ~300MB. Training: ~2 hours on RTX 4060
-```
-
-### 8.3 Dreamer World Model + Actor
-**Scripts**: `models/dreamer/train_world_model.py`, `models/dreamer/dreamer_rl_agent.py`
-
-#### What Dreamer Does Differently
-A standard RL agent (PPO) learns by actually taking actions in the real environment and observing results. This is slow and sample-inefficient.
-
-**Dreamer** uses a **World Model** to dream up thousands of imagined trade trajectories entirely in its own latent mind, without touching the real market. The Actor learns from these imagined trades. This makes it **10–100x more sample-efficient** than PPO.
-
-#### Dreamer Architecture
-```
-WORLD MODEL (RSSM — Recurrent State Space Model):
-  Input: market candles sequence
-  → Encoder: CNN/MLP → deterministic state h_t (128-dim)
-  → Transition model: predicts stochastic state z_t ~ N(μ, σ) (32-dim)
-  → Decoder: reconstructs OHLCV from (h_t, z_t)
-  → Reward model: predicts PnL from (h_t, z_t)
-  → Continuation model: p(episode continues)
-
-ACTOR (in imagination):
-  Input: (h_t, z_t) from World Model
-  → MLP: [256, 256] → action logits
-  → Executes action in imagination → gets imagined reward
-  → Learns from 15-step imagination rollouts
-
-CRITIC:
-  Input: (h_t, z_t)
-  → MLP: [256, 256] → value estimate V(s)
-```
-
-#### How Dreamer Integrates at Inference Time
-```python
-# At each candle close:
-# 1. World Model encodes current market state
-h_t, z_t = world_model.encode(current_candles)
-
-# 2. Actor selects action in imagination first
-imagined_action = actor(h_t, z_t)
-
-# 3. World Model simulates the next 5 candles in imagination
-imagined_states = world_model.imagine(h_t, z_t, imagined_action, steps=5)
-
-# 4. If imagined PnL > fee threshold, execute in real market
-imagined_pnl = reward_model(imagined_states).sum()
-if imagined_pnl > MIN_EXPECTED_PNL:
-    execute_trade(imagined_action)
-```
-
-### 8.4 Kelly Criterion Position Sizing
-Both RL Agent and Dreamer use Kelly for position sizing:
-```python
-def kelly_position_size(prob_win, rr_ratio, capital, max_kelly=0.25):
-    # Kelly formula: f* = (p * b - q) / b
-    # where p=prob_win, q=1-p, b=reward/risk ratio
-    kelly_fraction = (prob_win * rr_ratio - (1 - prob_win)) / rr_ratio
-    kelly_fraction = max(0, min(kelly_fraction, max_kelly))  # cap at 25%
-    return capital * kelly_fraction
-
-# Example: Meta-King says 80% prob up, TP=1.5%, SL=0.5% → R:R = 3.0
-# kelly = (0.80 * 3.0 - 0.20) / 3.0 = 0.733 → capped at 0.25
-# Position size = 25% of available capital
+def kelly_position_size(confidence, rr, capital, max_kelly):
+    if rr <= 0: return 0
+    p_win = confidence
+    p_loss = 1 - p_win
+    kelly = (p_win * rr - p_loss) / rr
+    # Max allocation is 10% if high regime transition probability, else 20%
+    return capital * min(max(kelly, 0.05), max_kelly)
 ```
 
 ---

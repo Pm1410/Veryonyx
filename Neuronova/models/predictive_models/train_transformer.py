@@ -4,6 +4,7 @@ import optuna
 import torch
 import logging
 import traceback
+import json
 import numpy as np
 import pandas as pd
 from datetime import datetime
@@ -176,7 +177,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_t
 
     base = "."
     LABEL_FILE = f"{base}/data/{symbol}/{interval}/labeled.parquet"
-    SSL_FEATURES = f"{base}/models/deep/ssl/encoder_{symbol}_{interval}_features.npy"
+    SSL_FEATURES = f"{base}/models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/encoder_{symbol}_{interval}_features.npy"
     
     if not os.path.exists(SSL_FEATURES) or not os.path.exists(LABEL_FILE):
         logging.error(f"❌ Required data missing. Ensure SSL pretraining ran.")
@@ -258,8 +259,15 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_t
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
     splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=20)
     
-    models_dir = f"models/trained/{symbol}/{interval}/transformer_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/transformer_ensemble"
     os.makedirs(models_dir, exist_ok=True)
+    
+    # Save architecture params for live inference
+    # Note: best_adv_epsilon was popped, but we don't need it for inference.
+    best_params["input_dim"] = X_seq.shape[2]
+    best_params["seq_len"] = seq_len
+    with open(f"{models_dir}/transformer_params.json", "w") as f:
+        json.dump(best_params, f, indent=4)
     
     oof_probs = np.zeros((len(X_seq), 3))
     oof_latents = np.zeros((len(X_seq), 32))
@@ -329,8 +337,8 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_t
 
     pred_out_path = f"{base}/data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/transformer_ssl_adv_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/transformer_ssl_adv_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     
     logging.info(f"✅ Saved Deep OOF SSL Transformer Probs to {out_file}")
 

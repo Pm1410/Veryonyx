@@ -1,0 +1,81 @@
+agent_id: dreamer_000029
+agent_path: Neuronova/models_trained/dreamer_000029
+agent_type: dreamer
+data:
+  symbol_timeframes:
+    BTCUSDT:
+    - 15m
+    ETHUSDT:
+    - 15m
+    SOLUSDT:
+    - 15m
+device: cuda
+encoder:
+  input_dim: 232
+  model_dim: 64
+  nhead: 4
+  num_layers: 2
+  output_dim: 22
+  paths:
+    BTCUSDT:
+      15m: Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth
+    ETHUSDT:
+      15m: Neuronova/models/trained/ssl/ETHUSDT_15m_encoder.pth
+    SOLUSDT:
+      15m: Neuronova/models/trained/ssl/SOLUSDT_15m_encoder.pth
+  sequence_len: 30
+  use_ssl_encoder: true
+env:
+  fee: 0.001
+  hold_penalty: -0.0003207969155534984
+  initial_balance: 1000.0
+  observation_dim: 22
+  sl_pct: 0.0020396060664776886
+  slippage: 0.001
+  tp_pct: 0.005
+  use_ssl_encoder: true
+epochs: 15
+eval:
+  episodes: 10
+  max_steps: 5000
+gamma: 0.9396524914684933
+hidden_size: 256
+lr: 0.00015935100728952642
+path: Neuronova/models_trained/dreamer_000029
+paths:
+  eval: Neuronova/models_trained/dreamer_000029/eval_results.csv
+  imagined_data: Neuronova/data
+  imagined_data_per_symbol:
+    BTCUSDT:
+      15m: Neuronova/data/BTCUSDT/15m/imagined_latents.csv
+    ETHUSDT:
+      15m: Neuronova/data/ETHUSDT/15m/imagined_latents.csv
+    SOLUSDT:
+      15m: Neuronova/data/SOLUSDT/15m/imagined_latents.csv
+  logs: Neuronova/models_trained/logs
+  model: Neuronova/models_trained/dreamer_000029/dreamer_model.pth
+  model_dir: Neuronova/models_trained/dreamer_000029
+  ppo_policy: Neuronova/models_trained/dreamer_000029/ppo_policy.pth
+  ppo_value: Neuronova/models_trained/dreamer_000029/ppo_value.pth
+  real_data: Neuronova/data
+ppo:
+  batch_size: 32
+  epochs: 15
+  lr: 0.00015935100728952642
+  policy_path: Neuronova/Neuronova/models_trained/dreamer_000029/ppo_policy.pth
+  symbols:
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
+  value_path: Neuronova/Neuronova/models_trained/dreamer_000029/ppo_value.pth
+regime_weighting: true
+reward_shaper:
+  alpha: 1.03
+  beta: 0.022
+  entropy_type: squared
+  gamma: 0.81
+  introspect: false
+  use_custom_metric: true
+  use_entropy_bonus: true
+  use_latent_norm: true
+reward_shaping: tp_sl

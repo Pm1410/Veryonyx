@@ -1,2 +1,0 @@
-final_balance,return_pct,num_trades,winrate,max_drawdown_pct,sharpe,sortino,profit_factor,calmar,underwater_pct,avg_net_pnl_pct,tp_exits,sl_exits,hold_exp_exits,total_slippage_cost,total_funding_cost,use_dynamic,tp_mult,sl_mult,symbol,interval,tp,sl,conf_min
-9883.57,-1.164,856,28.04,2.416,-6.7305,-42.4131,0.9064,-0.4819,96.06,-0.00136,220,608,28,0.042,0.0456,False,1.5,2.0,BTCUSDT,15m,0.015,0.005,0.75

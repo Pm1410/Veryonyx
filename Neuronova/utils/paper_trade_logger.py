@@ -31,7 +31,7 @@ import os
 from datetime import datetime
 from typing import Dict, Any
 
-# Exact 14-field schema — order is canonical, do not change
+# Exact 14-field schema + analytics — order is canonical, do not change
 TRADE_LOG_FIELDS = [
     "timestamp",
     "symbol",
@@ -47,6 +47,10 @@ TRADE_LOG_FIELDS = [
     "sl_set",
     "hours_held",
     "backtest_expected_pnl",
+    "cumulative_pnl",
+    "wins",
+    "losses",
+    "winrate"
 ]
 
 LOG_DIR = os.path.join("Neuronova", "logs", "paper_trades")
@@ -55,9 +59,10 @@ LOG_DIR = os.path.join("Neuronova", "logs", "paper_trades")
 def log_trade(trade: Dict[str, Any], symbol: str) -> str:
     """
     Append a closed trade record to the monthly CSV file for the given symbol.
+    Calculates cumulative analytics by reading the previous row if it exists.
 
     Args:
-        trade: Dict with keys from TRADE_LOG_FIELDS. Missing keys become empty string.
+        trade: Dict with keys from TRADE_LOG_FIELDS.
         symbol: Trading pair symbol, e.g. "BTCUSDT". Used for file naming.
 
     Returns:
@@ -68,6 +73,43 @@ def log_trade(trade: Dict[str, Any], symbol: str) -> str:
     os.makedirs(LOG_DIR, exist_ok=True)
 
     file_exists = os.path.exists(path)
+    
+    # Initialize analytics
+    cum_pnl = 0.0
+    wins = 0
+    losses = 0
+    
+    # Read previous analytics from the last row if file exists
+    if file_exists:
+        try:
+            with open(path, "r", newline="") as f:
+                reader = csv.DictReader(f)
+                rows = list(reader)
+                if rows:
+                    last_row = rows[-1]
+                    cum_pnl = float(last_row.get("cumulative_pnl", 0.0) or 0.0)
+                    wins = int(last_row.get("wins", 0) or 0)
+                    losses = int(last_row.get("losses", 0) or 0)
+        except Exception as e:
+            print(f"⚠️ Could not read previous analytics from log: {e}")
+            
+    # Update analytics with current trade
+    current_pnl = float(trade.get("pnl_pct", 0.0))
+    cum_pnl += current_pnl
+    if current_pnl > 0:
+        wins += 1
+    elif current_pnl <= 0:
+        # Note: exactly 0 is typically counted as a loss in RR metrics since fees eat it,
+        # or we just count it as loss for conservatism.
+        losses += 1
+        
+    total_trades = wins + losses
+    winrate = (wins / total_trades) if total_trades > 0 else 0.0
+    
+    trade["cumulative_pnl"] = cum_pnl
+    trade["wins"] = wins
+    trade["losses"] = losses
+    trade["winrate"] = winrate
 
     with open(path, "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=TRADE_LOG_FIELDS)
@@ -81,7 +123,7 @@ def log_trade(trade: Dict[str, Any], symbol: str) -> str:
     print(
         f"📝 Trade logged: {trade.get('symbol', symbol)} {direction_str} "
         f"@ {trade.get('entry_price', '?')} → {trade.get('exit_reason', '?')} "
-        f"| PnL: {pnl_emoji} {float(pnl):.3%} | file: {path}"
+        f"| PnL: {pnl_emoji} {float(pnl):.3%} | Cum PnL: {cum_pnl:.3%} | WR: {winrate:.1%} ({wins}W/{losses}L) | file: {path}"
     )
 
     return path

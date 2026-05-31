@@ -18,7 +18,7 @@ os.chdir(PROJECT_ROOT)
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "Neuronova"))
 
 from utils.logger import info, logger as _log
-from models.evolutionary.population_manager import load_population, load_registry, save_registry, kill_agent
+from models.evolutionary.population_manager import load_population, load_registry, save_registry, kill_agent, MAX_POPULATION, TOP_K
 from models.evolutionary.train_agent_worker import train_agent_from_config
 from models.evolutionary.evaluate_darwin_agent import evaluate_darwin_agent
 from models.dreamer.dreamer_ppo import DreamerPPOPolicy
@@ -56,7 +56,7 @@ MODELS_DIR = "Neuronova/models_trained"
 
 def train_single_agent(args):
     aid, i = args
-    info(f"🧬 [Agent {i+1}/10] Training Evolutionary Organism: {aid} (Parallel Process)")
+    info(f"🧬 [Agent {i+1}/{MAX_POPULATION}] Training Evolutionary Organism: {aid} (Parallel Process)")
     try:
         train_agent_from_config(aid)
         
@@ -69,18 +69,48 @@ def train_single_agent(args):
         _log.error(f"❌ Failed training agent {aid}: {e}")
         return (aid, False)
 
-def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, out_csv_path, model_name):
+def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, out_path, model_name):
     """
-    Generates Out-Of-Fold predictions for the PPO agent policy and saves them to a CSV.
+    Generates Out-Of-Fold predictions for the PPO agent policy and saves them to a parquet.
     Uses FusionEncoder to match the trained policy dimensions.
     """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cpu"
+    torch.set_num_threads(1)
     
     # 1. Load full 3-symbol dictionary matching model training data structure
-    from models.reinforcement_learning.evaluate_rl_agent import load_df_dict as rl_load_df_dict
-    symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-    full_df_dict = rl_load_df_dict(symbols, [interval])
+    symbols = [symbol] + [s for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] if s != symbol]
+    if df_dict is not None:
+        full_df_dict = df_dict
+    else:
+        from models.reinforcement_learning.generate_rl_input import load_rl_input_data
+        full_df_dict = load_rl_input_data(symbols=symbols, timeframes=[interval])
     
+    # Pad shorter dataframes to ensure we get predictions for the full length of the target symbol
+    target_len = len(full_df_dict[symbol][interval])
+    for sym in symbols:
+        if sym not in full_df_dict or interval not in full_df_dict[sym]:
+            # Create a dummy df if missing
+            dummy = pd.DataFrame(index=full_df_dict[symbol][interval].index)
+            dummy["close"] = 1.0
+            dummy["prob_up"] = 0.33
+            dummy["prob_down"] = 0.33
+            dummy["prob_neutral"] = 0.33
+            dummy["current_atr"] = 0.01
+            dummy["regime_state"] = 1.0
+            dummy["funding_rate"] = 0.0001
+            dummy["imagined_pnl"] = 0.0
+            full_df_dict[sym] = {interval: dummy.reset_index()}
+        else:
+            df_sym = full_df_dict[sym][interval]
+            if len(df_sym) < target_len:
+                last_row = df_sym.iloc[-1:]
+                pad_len = target_len - len(df_sym)
+                padded = pd.concat([last_row] * pad_len, ignore_index=True)
+                full_df_dict[sym][interval] = pd.concat([df_sym, padded], ignore_index=True)
+
+    # Read original timestamps for the target symbol since rl_load_df_dict drops them
+    timestamps = full_df_dict[symbol][interval]["timestamp"].values
+
     # 2. Load imagined data per symbol
     imagined_data = {}
     for sym in symbols:
@@ -95,7 +125,7 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
         else:
             imagined_data[sym][interval] = np.zeros((10000, 129), dtype=np.float32)
 
-    # 3. Initialize Multi-Symbol Env
+    # 3. Initialize Multi-Symbol Env with bypass_ppo=False
     env = MultiTFMultiSymbolEnv(
         df_dict=full_df_dict,
         imagined_data=imagined_data,
@@ -104,17 +134,15 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
         inference_mode=True,
         reward_shaping=False,
         fusion_mode=True,
-        use_encoder=False
+        use_encoder=False,
+        bypass_ppo=False
     )
     
     # 4. Calculate input dimension dynamically and load FusionEncoder
-    first_sym = symbols[0]
-    real_feature_dim = full_df_dict[first_sym][interval].shape[1] * 32
-    imagined_dim = imagined_data[first_sym][interval].shape[1]
-    total_input_dim = (real_feature_dim + imagined_dim) * len(symbols)
+    total_input_dim = env.observation_space.shape[0]
     
-    fusion_encoder = FusionEncoder(input_dim=total_input_dim).to(device)
-    fusion_path = "Neuronova/models/trained/fusion_encoder_weights.pth"
+    fusion_encoder = FusionEncoder(input_dim=total_input_dim, output_dim=22).to(device)
+    fusion_path = "Neuronova/models/trained/Assets/Global/Predictive Models/fusion_encoder/fusion_encoder_weights.pth"
     if os.path.exists(fusion_path):
         fusion_encoder.load_state_dict(torch.load(fusion_path, map_location=device))
     fusion_encoder.eval()
@@ -134,26 +162,59 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
     while not done:
         idx = env.indices[symbol]
         tf = interval
-        df_raw = full_df_dict[symbol][tf]
-        ts = df_raw.iloc[idx]["timestamp"] if "timestamp" in df_raw.columns else df_raw.index[idx]
+        
+        # Robust timestamp retrieval
+        if idx < len(timestamps):
+            ts = timestamps[idx]
+        else:
+            ts = timestamps[-1]
         
         obs_tensor = torch.tensor(obs, dtype=torch.float32).unsqueeze(0).to(device)
         with torch.no_grad():
             latent = fusion_encoder(obs_tensor)
             logits = policy(latent)
             
-        probs = torch.softmax(logits, dim=-1).squeeze(0).detach().cpu().numpy()
+        probs = torch.softmax(logits, dim=-1).flatten().detach().cpu().numpy()
         
+        # Map PPO policy execution decision to directional probabilities for backtest_king.
+        # obs is: p_up, p_nt, p_dn, conf, pos, unrealized_pnl, ...
+        p_up_forecast = float(obs[0])
+        p_nt_forecast = float(obs[1])
+        p_dn_forecast = float(obs[2])
+        
+        if p_up_forecast > p_dn_forecast and p_up_forecast > p_nt_forecast:
+            king_signal = 1  # BUY/LONG
+        elif p_dn_forecast > p_up_forecast and p_dn_forecast > p_nt_forecast:
+            king_signal = -1 # SELL/SHORT
+        else:
+            king_signal = 0  # NEUTRAL
+            
+        agent_action = int(np.argmax(probs))
+        if king_signal == 1 and agent_action == 1:
+            prob_up = 1.0
+            prob_down = 0.0
+            prob_neutral = 0.0
+        elif king_signal == -1 and agent_action == 1:
+            prob_up = 0.0
+            prob_down = 1.0
+            prob_neutral = 0.0
+        else:
+            prob_up = 0.0
+            prob_down = 0.0
+            prob_neutral = 1.0
+            
         records.append({
             "timestamp": ts,
-            "prob_down": float(probs[1]),
-            "prob_neutral": float(probs[2]),
-            "prob_up": float(probs[0]),
+            "prob_down": prob_down,
+            "prob_neutral": prob_neutral,
+            "prob_up": prob_up,
             "model": model_name
         })
         
-        # Step env
-        step_result = env.step(2)
+        # Step env with the policy chosen action
+        action = int(np.argmax(probs))
+        env_action = {s: action for s in env.symbols}
+        step_result = env.step(env_action)
         if len(step_result) == 5:
             obs, _, done, _, _ = step_result
         else:
@@ -163,8 +224,8 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
             
     df_preds = pd.DataFrame(records)
     df_preds["timestamp"] = pd.to_datetime(df_preds["timestamp"])
-    df_preds.to_csv(out_csv_path, index=False)
-    info(f"🧬 Exported OOF predictions for {model_name} to {out_csv_path}")
+    df_preds.to_parquet(out_path, index=False)
+    info(f"🧬 Exported OOF predictions for {model_name} to {out_path} ({len(df_preds)} rows)")
 
 def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     info(f"🧬 Starting Evolutionary Darwin Loop for {symbol}_{interval}...")
@@ -174,16 +235,16 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     population, registry = load_population()
     active_agents = [a for a in population if registry.get(a["id"], {}).get("status") == "active"]
     
-    if len(active_agents) < 10:
-        needed = 10 - len(active_agents)
+    if len(active_agents) < MAX_POPULATION:
+        needed = MAX_POPULATION - len(active_agents)
         info(f"⚠️ Active population only has {len(active_agents)} agents. Generating {needed} new agents using Darwin parameter selection...")
         add_new_agents(needed)
         population, registry = load_population()
         active_agents = [a for a in population if registry.get(a["id"], {}).get("status") == "active"]
         
-    # Select exactly 10 agents
-    target_agents = active_agents[:10]
-    info(f"🎯 Selected 10 Darwin candidate agents for this generation: {[a['id'] for a in target_agents]}")
+    # Select exactly MAX_POPULATION agents
+    target_agents = active_agents[:MAX_POPULATION]
+    info(f"🎯 Selected {MAX_POPULATION} Darwin candidate agents for this generation: {[a['id'] for a in target_agents]}")
     
     # Identify which agents actually need training (elites preserved vs newly added)
     agents_to_train = []
@@ -200,18 +261,18 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     info(f"🌟 Preserving {len(elites_preserved)} elite agents as-is (weights loaded without retraining): {elites_preserved}")
     info(f"🚀 Newly spawned agents requiring training ({len(agents_to_train)}): {agents_to_train}")
     
-    # 2. Train newly spawned agents sequentially (to protect GPU VRAM)
+    # 2. Train newly spawned agents (5 simultaneously)
     if agents_to_train:
-        info("🚀 Training newly spawned Evolutionary candidates sequentially to prevent GPU OOM...")
-        for i, aid in enumerate(agents_to_train):
-            train_single_agent((aid, i))
+        info("🚀 Training newly spawned Evolutionary candidates (5 simultaneously)...")
+        with NoDaemonPool(processes=min(5, len(agents_to_train))) as pool:
+            pool.map(train_single_agent, [(aid, i) for i, aid in enumerate(agents_to_train)])
             
     # 3. Evaluate sequentially, one-by-one to avoid concurrent evaluation load
-    info("📊 Sequential evaluation of all 10 Evolutionary candidates started...")
+    info(f"📊 Sequential evaluation of all {MAX_POPULATION} Evolutionary candidates started...")
     trained_metrics = []
     for i, agent in enumerate(target_agents):
         aid = agent["id"]
-        info(f"📊 [Agent {i+1}/10] Evaluating Evolutionary Organism sequentially: {aid}")
+        info(f"📊 [Agent {i+1}/{MAX_POPULATION}] Evaluating Evolutionary Organism sequentially: {aid}")
         try:
             # Empty PyTorch CUDA Cache to protect VRAM between models
             if torch.cuda.is_available():
@@ -233,9 +294,9 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     for rank, (aid, score, _) in enumerate(trained_metrics):
         info(f"Rank {rank+1}: {aid} | Score: {score:.4f}")
         
-    # 4. Extract Top 5 Elites & 5 Graveyard candidates
-    elites = trained_metrics[:5]
-    graveyard_candidates = trained_metrics[5:]
+    # 4. Extract Top Elites & Graveyard candidates
+    elites = trained_metrics[:TOP_K]
+    graveyard_candidates = trained_metrics[TOP_K:]
     
     # 5. Process Elites
     os.makedirs(ELITE_DIR, exist_ok=True)
@@ -246,10 +307,10 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
             interval: pd.read_parquet(f"Neuronova/data/{symbol}/{interval}/labeled.parquet")
         }
     }
-    encoder_path = f"Neuronova/models/trained/ssl/{symbol}_{interval}_encoder.pth"
+    encoder_path = f"Neuronova/models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/{symbol}_{interval}_encoder.pth"
     
     for rank, (aid, score, metrics) in enumerate(elites):
-        info(f"🌟 Elite Candidate {rank+1}/5: {aid} (Score: {score:.4f})")
+        info(f"🌟 Elite Candidate {rank+1}/{TOP_K}: {aid} (Score: {score:.4f})")
         src_path = os.path.join(MODELS_DIR, aid)
         dst_path = os.path.join(ELITE_DIR, symbol, f"darwin_{rank}")
         
@@ -267,19 +328,22 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
         # Save soft prediction OOF file
         soft_pred_dir = f"Neuronova/data/processed/{symbol}/{interval}/soft_preds"
         os.makedirs(soft_pred_dir, exist_ok=True)
-        out_csv = f"{soft_pred_dir}/darwin_{rank}_oof.csv"
+        out_path = f"{soft_pred_dir}/darwin_{rank}_oof.parquet"
         policy_path = os.path.join(dst_path, "ppo_policy.pth")
         
         if os.path.exists(policy_path):
-            generate_rl_oof_preds(
-                policy_path=policy_path,
-                encoder_path=encoder_path,
-                df_dict=df_dict,
-                symbol=symbol,
-                interval=interval,
-                out_csv_path=out_csv,
-                model_name=f"darwin_{rank}"
-            )
+            try:
+                generate_rl_oof_preds(
+                    policy_path=policy_path,
+                    encoder_path=encoder_path,
+                    df_dict=df_dict,
+                    symbol=symbol,
+                    interval=interval,
+                    out_path=out_path,
+                    model_name=f"darwin_{rank}"
+                )
+            except Exception as oof_err:
+                _log.warning(f"⚠️ OOF generation failed for elite {aid} (non-blocking): {oof_err}")
         else:
             _log.warning(f"⚠️ PPO policy not found for elite {aid} at {policy_path}!")
             
@@ -312,7 +376,7 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbol", type=str, default="ETHUSDT")
+    parser.add_argument("--symbol", type=str, default="SOLUSDT")
     parser.add_argument("--interval", type=str, default="15m")
     args = parser.parse_args()
     

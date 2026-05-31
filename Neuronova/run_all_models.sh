@@ -37,3 +37,5 @@ python3 models/train_meta_model.py
 echo "=========================================="
 echo "✅ ALL FAST MODELS TRAINED SUCCESSFULLY"
 echo "=========================================="
+
+uvicorn dashboard.server:app --host 127.0.0.1 --port 8000 --reload

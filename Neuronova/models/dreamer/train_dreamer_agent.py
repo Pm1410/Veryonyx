@@ -59,8 +59,8 @@ def train_offline_ppo():
 
     # Paths
     paths = config.get("paths", {})
-    policy_save_path = paths.get("ppo_policy", "Neuronova/models/trained/dreamer_ppo_policy.pth")
-    value_save_path = paths.get("ppo_value", "Neuronova/models/trained/dreamer_ppo_value.pth")
+    policy_save_path = "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth"
+    value_save_path = "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth"
     
     os.makedirs(os.path.dirname(policy_save_path), exist_ok=True)
 
@@ -228,41 +228,88 @@ def train_offline_ppo():
 
     # 5. Generate and Export OOF Soft Predictions for Meta-King Ingestion
     policy.eval()
+    
+    USE_SSL_ENCODER = config.get("encoder", {}).get("use_ssl_encoder", False)
+    RAW_INPUT_DIM = config.get("encoder", {}).get("input_dim", 232)
+    ENCODED_DIM = config.get("encoder", {}).get("output_dim", 128)
+    ENCODER_BASE_PATH = os.path.join(ROOT, "models", "trained", "ssl")
+
+    try:
+        from models.ssl_encoder import load_ssl_encoder
+    except ImportError:
+        load_ssl_encoder = None
+
     for symbol, timeframes in symbol_timeframes.items():
         for tf in timeframes:
             try:
-                csv_path = os.path.join(ROOT, "data", symbol, tf, "imagined_latents.csv")
                 labeled_path = os.path.join(ROOT, "data", symbol, tf, "labeled.parquet")
-                if not os.path.exists(csv_path) or not os.path.exists(labeled_path):
-                    _log.warning(f"⚠️ Missing files for {symbol}-{tf} soft pred generation.")
+                if not os.path.exists(labeled_path):
+                    _log.warning(f"⚠️ Missing labeled.parquet for {symbol}-{tf} soft pred generation.")
                     continue
 
-                df_latents = pd.read_csv(csv_path)
                 df_labeled = pd.read_parquet(labeled_path)
+                df_clean = df_labeled.replace([np.inf, -np.inf], np.nan).dropna()
+                aligned_timestamps = df_clean["timestamp"].values if "timestamp" in df_clean.columns else df_clean.index.values
 
-                # Strip confidence if present
-                arr_latents = df_latents.values.astype(np.float32)
-                if arr_latents.shape[1] == 129:
-                    arr_latents = arr_latents[:, :-1]
+                df_features = df_clean.select_dtypes(include=[np.number])
+                current_dim = df_features.shape[1]
+                if current_dim > RAW_INPUT_DIM:
+                    df_features = df_features.iloc[:, :RAW_INPUT_DIM]
+                elif current_dim < RAW_INPUT_DIM:
+                    for i in range(RAW_INPUT_DIM - current_dim):
+                        df_features[f"_pad_{i}"] = 0.0
 
-                num_samples = min(len(arr_latents), len(df_labeled))
-                arr_latents = arr_latents[:num_samples]
-                
-                # Fetch timestamps from labeled data
-                if "timestamp" in df_labeled.columns:
-                    timestamps = df_labeled.iloc[:num_samples]["timestamp"].values
-                else:
-                    timestamps = df_labeled.index[:num_samples].values
+                obs_data = df_features.values.astype(np.float32)
 
-                # Inference through policy
-                latents_tensor = torch.tensor(arr_latents, dtype=torch.float32, device=DEVICE)
-                with torch.no_grad():
-                    logits = policy(latents_tensor)
-                    probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                # Load SSL Encoder if needed
+                encoder = None
+                if USE_SSL_ENCODER and load_ssl_encoder is not None:
+                    encoder_path = os.path.join(ENCODER_BASE_PATH, f"{symbol}_{tf}_encoder.pth")
+                    if os.path.exists(encoder_path):
+                        encoder = load_ssl_encoder(
+                            encoder_path,
+                            input_dim=RAW_INPUT_DIM,
+                            model_dim=config["encoder"]["model_dim"],
+                            nhead=config["encoder"]["nhead"],
+                            num_layers=config["encoder"]["num_layers"],
+                            latent_dim=ENCODED_DIM,
+                            device=DEVICE
+                        )
 
-                # Action mapping: 0 -> prob_up, 1 -> prob_down, 2 -> prob_neutral
+                # Load World Model
+                wm_path = os.path.join(ROOT, config["world_model"].get("path", ""), f"{symbol}_{tf}_world_model.pth")
+                if not os.path.exists(wm_path):
+                    _log.warning(f"⚠️ World Model missing: {wm_path}. Skipping OOF.")
+                    continue
+                    
+                world_model = WorldModel(input_dim=ENCODED_DIM if USE_SSL_ENCODER else LATENT_DIM, latent_dim=LATENT_DIM, hidden_dim=HIDDEN_DIM).to(DEVICE)
+                world_model.load_state_dict(torch.load(wm_path, map_location=DEVICE))
+                world_model.eval()
+
+                # Process in batches
+                batch_size = 4096
+                all_probs = []
+
+                for i in range(0, len(obs_data), batch_size):
+                    batch_obs = torch.tensor(obs_data[i:i+batch_size], dtype=torch.float32).to(DEVICE)
+                    if USE_SSL_ENCODER and encoder is not None:
+                        batch_obs = batch_obs.unsqueeze(1)
+                        with torch.no_grad():
+                            batch_encoded = encoder(batch_obs).squeeze(1)
+                    else:
+                        batch_encoded = batch_obs
+
+                    with torch.no_grad():
+                        latent = world_model.encode(batch_encoded)
+                        if isinstance(latent, tuple): latent = latent[0]
+                        logits = policy(latent)
+                        probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                        all_probs.append(probs)
+
+                probs = np.concatenate(all_probs, axis=0)
+
                 df_preds = pd.DataFrame({
-                    "timestamp": timestamps,
+                    "timestamp": aligned_timestamps,
                     "prob_down": probs[:, 1],
                     "prob_neutral": probs[:, 2],
                     "prob_up": probs[:, 0],
@@ -272,9 +319,9 @@ def train_offline_ppo():
 
                 out_dir = os.path.join(ROOT, "data", "processed", symbol, tf, "soft_preds")
                 os.makedirs(out_dir, exist_ok=True)
-                out_file = os.path.join(out_dir, "dreamer_oof.csv")
-                df_preds.to_csv(out_file, index=False)
-                _log.success(f"✅ Generated Dreamer OOF soft-predictions for {symbol}-{tf} to {out_file}")
+                out_file = os.path.join(out_dir, "dreamer_oof.parquet")
+                df_preds.to_parquet(out_file, index=False)
+                _log.success(f"✅ Generated Full Dreamer OOF soft-predictions for {symbol}-{tf} to {out_file} ({len(df_preds)} rows)")
 
             except Exception as e:
                 _log.error(f"❌ Failed to generate soft preds for {symbol}-{tf}: {e}")

@@ -3,81 +3,81 @@ import pandas as pd
 import numpy as np
 
 # === Config ===
-ROOT = "Neuronova"
-DATA_FOLDER = os.path.join(ROOT, "data/processed")
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT", "DOTUSDT"]
-TIMEFRAMES = ["15m", "1h"]
-FILENAME = "live_rl_input.parquet"
-MIN_ROWS_REQUIRED = 300
-
-def normalize_features(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Normalize all columns except timestamp using min-max scaling.
-    """
-    feature_cols = [col for col in df.columns if col not in ['timestamp']]
-    norm_df = (df[feature_cols] - df[feature_cols].min()) / (df[feature_cols].max() - df[feature_cols].min() + 1e-9)
-    norm_df = norm_df.fillna(0.0)
-    return pd.concat([df[["timestamp"]], norm_df], axis=1)
-
-def compute_reward(df: pd.DataFrame) -> pd.Series:
-    """
-    Compute reward proxy as next-step delta of volatility or fallback first feature.
-    """
-    if "mid_price_volatility" in df.columns:
-        return df["mid_price_volatility"].shift(-1) - df["mid_price_volatility"]
-    else:
-        default_col = [col for col in df.columns if col not in ['timestamp']][0]
-        return df[default_col].diff().shift(-1)
+ROOT = "." if os.path.basename(os.getcwd()) == "Neuronova" else "Neuronova"
+DATA_FOLDER = os.path.join(ROOT, "data")
+PROCESSED_FOLDER = os.path.join(ROOT, "data/processed")
+SYMBOLS = ["SOLUSDT"]
+TIMEFRAMES = ["15m"]
 
 def load_rl_input_data(symbols=SYMBOLS, timeframes=TIMEFRAMES) -> dict:
-    """
-    Load and preprocess RL inputs for all symbols and timeframes.
-    Returns: nested dict {symbol: {tf: df}} with normalized features and reward column.
-    """
     rl_data = {}
-
     for symbol in symbols:
         rl_data[symbol] = {}
-
         for tf in timeframes:
-            file_path = os.path.join(DATA_FOLDER, symbol, tf, FILENAME)
-
-            if not os.path.exists(file_path):
-                print(f"⚠️ Missing: {file_path}")
+            king_path = os.path.join(PROCESSED_FOLDER, symbol, tf, "soft_preds/king_meta_oof.parquet")
+            label_path = os.path.join(DATA_FOLDER, symbol, tf, "labeled.parquet")
+            imagined_path = os.path.join(DATA_FOLDER, symbol, tf, "imagined_pnl.parquet")
+            
+            if not os.path.exists(king_path) or not os.path.exists(label_path):
+                print(f"⚠️ Missing paths for {symbol}-{tf}")
                 continue
-
+                
             try:
-                df = pd.read_parquet(file_path)
-                if df.empty or len(df) < MIN_ROWS_REQUIRED or len(df.columns) < 5:
-                    print(f"⚠️ Skipping: {symbol}-{tf} due to insufficient data")
+                df_king = pd.read_parquet(king_path)
+                df_label = pd.read_parquet(label_path)
+                
+                # Align timestamps
+                if "timestamp" not in df_king.columns:
+                    df_king = df_king.reset_index()
+                if "timestamp" not in df_label.columns:
+                    df_label = df_label.reset_index()
+                    
+                df_king["timestamp"] = pd.to_datetime(df_king["timestamp"])
+                df_label["timestamp"] = pd.to_datetime(df_label["timestamp"])
+                
+                df_king = df_king.set_index("timestamp").sort_index()
+                df_label = df_label.set_index("timestamp").sort_index()
+                
+                df = df_king.join(df_label, how="inner")
+                
+                # Merge Imagined PnL
+                if os.path.exists(imagined_path):
+                    df_imagined = pd.read_parquet(imagined_path)
+                    if "timestamp" not in df_imagined.columns:
+                        df_imagined = df_imagined.reset_index()
+                    df_imagined["timestamp"] = pd.to_datetime(df_imagined["timestamp"])
+                    df_imagined = df_imagined.set_index("timestamp").sort_index()
+                    
+                    df = df.join(df_imagined, how="left")
+                    df["imagined_pnl"] = df["imagined_pnl"].fillna(0.0)
+                    print(f"🔗 Merged Dreamer expected PnL for {symbol}-{tf}")
+                else:
+                    df["imagined_pnl"] = 0.0
+                    print(f"⚠️ Dreamer expected PnL missing for {symbol}-{tf}, defaulting to 0.0")
+
+                if df.empty:
                     continue
-
-                # Basic cleanup
-                df = df.dropna().sort_values("timestamp").reset_index(drop=True)
-
-                # Normalize features and compute reward
-                norm_df = normalize_features(df)
-                reward = compute_reward(df).rename("reward")
-                norm_df["reward"] = reward
-
-                # Final cleanup
-                norm_df.dropna(inplace=True)
-                rl_data[symbol][tf] = norm_df
-                print(f"✅ Loaded: {symbol}-{tf} | Shape: {norm_df.shape}")
-
+                
+                # Ensure we have prob_up, prob_down, prob_neutral
+                # Create synthetic ATR and regime if missing for now
+                if "high" in df.columns and "low" in df.columns:
+                    df["current_atr"] = (df["high"] - df["low"]).rolling(14).mean().fillna(0)
+                else:
+                    df["current_atr"] = 0.01
+                    
+                df["regime_state"] = 1.0 # default to 1 (normal)
+                df["funding_rate"] = 0.0001
+                
+                rl_data[symbol][tf] = df.reset_index()
+                print(f"✅ Loaded: {symbol}-{tf} | Shape: {df.shape}")
             except Exception as e:
                 print(f"❌ Error processing {symbol}-{tf}: {e}")
                 continue
-
-        # Remove if symbol has no valid tf
+                
         if not rl_data[symbol]:
             del rl_data[symbol]
-
-    if not rl_data:
-        raise RuntimeError("❌ No RL data could be loaded or processed.")
-
+            
     return rl_data
 
-# === CLI ===
 if __name__ == "__main__":
-    data = load_rl_input_data()
+    load_rl_input_data()

@@ -92,8 +92,14 @@ class SpecialistCouncil:
             for model_dir in os.listdir(cml_dir):
                 full_dir = os.path.join(cml_dir, model_dir)
                 if not os.path.isdir(full_dir): continue
+                if "minirocket" in model_dir.lower(): continue
                 
                 name = model_dir.replace("_ensemble", "")
+                
+                # Name mapping for Meta-King alignment
+                if model_dir == "lgbm_ensemble": name = "lgbm_ensemble"
+                if model_dir == "xgb_ensemble": name = "xgb_ensemble"
+                if model_dir == "catboost_ensemble": name = "catboost"
                 
                 # Try finding a pkl or json
                 pkl_files = glob.glob(os.path.join(full_dir, "*.pkl"))
@@ -102,11 +108,16 @@ class SpecialistCouncil:
                 if json_files and "xgb" in name:
                     model = xgb.XGBClassifier()
                     model.load_model(json_files[0])
-                    self.models[model_dir] = ("xgb", model)
+                    self.models[name] = ("xgb", model)
                 elif pkl_files:
                     try:
-                        model = joblib.load(pkl_files[0])
-                        self.models[model_dir] = ("joblib", model)
+                        # Find the ensemble pkl
+                        pkl_to_load = pkl_files[0]
+                        for f in pkl_files:
+                            if "ensemble" in f.lower() or "final" in f.lower() or "regime" in f.lower():
+                                pkl_to_load = f
+                        model = joblib.load(pkl_to_load)
+                        self.models[name] = ("joblib", model)
                     except Exception as e:
                         print(f"Failed to load {pkl_files[0]}: {e}")
                         
@@ -120,6 +131,13 @@ class SpecialistCouncil:
                 pt_files = glob.glob(os.path.join(full_dir, "*.pt"))
                 if pt_files:
                     try:
+                        # Prefer fold_0 over arbitrary HPO checkpoints
+                        pt_to_load = pt_files[0]
+                        folds = sorted([f for f in pt_files if "fold" in f])
+                        # Filter to only the final folds 0-3, ignore large HPO numbers
+                        final_folds = [f for f in folds if f.split("_fold_")[-1].split(".")[0] in ["0", "1", "2", "3"]]
+                        if final_folds: pt_to_load = final_folds[0]
+                        
                         # Try to find corresponding params json
                         params_file = None
                         if "lstm" in model_dir: params_file = os.path.join(full_dir, "lstm_params.json")
@@ -132,7 +150,7 @@ class SpecialistCouncil:
                             with open(params_file, "r") as f:
                                 params = json.load(f)
                         
-                        state_dict_or_model = torch.load(pt_files[0], map_location=self.device, weights_only=False)
+                        state_dict_or_model = torch.load(pt_to_load, map_location=self.device, weights_only=False)
                         
                         if isinstance(state_dict_or_model, dict):
                             if params is None:
@@ -154,6 +172,8 @@ class SpecialistCouncil:
                             else:
                                 print(f"⚠️ Unknown deep architecture {model_dir}")
                                 continue
+                                
+                            model.input_dim = input_dim
                             
                             model.load_state_dict(state_dict_or_model)
                         else:
@@ -161,22 +181,30 @@ class SpecialistCouncil:
                             
                         if hasattr(model, "eval"):
                             model.eval()
-                        self.models[model_dir] = ("torch", model)
+                            
+                        # Name mapping for Meta-King alignment
+                        name = model_dir
+                        if name == "lstm_ensemble": name = "lstm_ssl_ensemble"
+                        if name == "transformer_ensemble": name = "transformer_ssl_adv"
+                        
+                        self.models[name] = ("torch", model)
                     except Exception as e:
                         print(f"Failed to load {pt_files[0]}: {e}")
+                else:
+                    # Fallback for other files if needed
+                    pass
                         
-        # Darwin
-        darwin_files = glob.glob(os.path.join(self.assets_dir, "Darwin", "*.pt"))
-        for i, df in enumerate(darwin_files):
-            try:
-                model = torch.load(df, map_location=self.device, weights_only=False)
-                if isinstance(model, dict):
-                    print(f"⚠️ Darwin {i} is a state_dict. Cannot load.")
-                    continue
-                if hasattr(model, "eval"): model.eval()
-                self.models[f"darwin_{i}"] = ("torch", model)
-            except Exception as e:
-                pass
+        # Darwin (Top 3 agents)
+        # Since Darwin agents saved their soft preds offline and may not have 
+        # live .pt weights, we add them as placeholders so the pipeline imputes neutral probabilities
+        # for them, preventing missing-column errors in Meta-King.
+        self.models["darwin_0"] = (None, None)
+        self.models["darwin_1"] = (None, None)
+        self.models["darwin_2"] = (None, None)
+
+        # Add regime_hmm to the predictive models so Meta King gets its probabilities
+        if hasattr(self, 'regime_detector') and self.regime_detector is not None:
+            self.models["regime_hmm"] = ("hmm", self.regime_detector)
                 
         # Other explicit paths if needed...
         print(f"Loaded {len(self.models)} specialist ensembles/models.")

@@ -58,10 +58,10 @@ ENTRY_DELAY         = 1           # candles after signal before fill
 
 # ── Loaders ───────────────────────────────────────────────────────────────────
 def load_king_predictions(symbol, interval):
-    path = f"data/processed/{symbol}/{interval}/soft_preds/king_meta_oof.csv"
+    path = f"data/processed/{symbol}/{interval}/soft_preds/king_meta_oof.parquet"
     if not os.path.exists(path):
         raise FileNotFoundError(f"❌ King predictions not found: {path}")
-    df = pd.read_csv(path)
+    df = pd.read_parquet(path)
     if "timestamp" not in df.columns:
         for cand in ("index", "Unnamed: 0"):
             if cand in df.columns:

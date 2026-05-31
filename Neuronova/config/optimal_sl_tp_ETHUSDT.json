@@ -1,8 +1,0 @@
-{
-    "symbol": "ETHUSDT",
-    "use_dynamic": true,
-    "tp": 3.0,
-    "sl": 5.0,
-    "expected_return_pct": 0.024,
-    "sharpe": 0.0396
-}

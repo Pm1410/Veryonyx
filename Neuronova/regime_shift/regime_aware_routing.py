@@ -2,6 +2,75 @@ import numpy as np
 import pandas as pd
 import yaml
 import os
+from collections import deque
+
+class RegimeRouter:
+    """
+    Regime-Specialist Router combining predictions from 10 specialists via
+    soft-weighted voting based on rolling performance (Sharpe ratio) per regime.
+    Includes cold-start fallback and transition-based Kelly capping.
+    """
+    def __init__(self, num_specialists=10, window_size=500, cold_start_min=50):
+        self.num_specialists = num_specialists
+        self.window_size = window_size
+        self.cold_start_min = cold_start_min
+        # Maps regime_id -> list of deques of length window_size (one deque per specialist)
+        self.regime_buffers = {}
+
+    def update_performance(self, regime_id: int, specialist_returns: np.ndarray):
+        """
+        Update the rolling window buffer for the given regime with returns/profits from each specialist.
+        """
+        if regime_id not in self.regime_buffers:
+            self.regime_buffers[regime_id] = [deque(maxlen=self.window_size) for _ in range(self.num_specialists)]
+        
+        for i in range(self.num_specialists):
+            self.regime_buffers[regime_id][i].append(float(specialist_returns[i]))
+
+    def get_weights(self, regime_id: int) -> np.ndarray:
+        """
+        Computes softmax of recent Sharpe ratio in the given regime.
+        Defaults to equal weights if the buffer has fewer than cold_start_min entries.
+        """
+        if regime_id not in self.regime_buffers:
+            return np.ones(self.num_specialists) / self.num_specialists
+            
+        buffers = self.regime_buffers[regime_id]
+        n_samples = len(buffers[0])
+        
+        if n_samples < self.cold_start_min:
+            return np.ones(self.num_specialists) / self.num_specialists
+            
+        metrics = np.zeros(self.num_specialists)
+        for i in range(self.num_specialists):
+            history = np.array(buffers[i])
+            mean_ret = np.mean(history)
+            std_ret = np.std(history)
+            # Compute Sharpe Ratio with safety epsilon
+            sharpe = mean_ret / (std_ret + 1e-8)
+            metrics[i] = sharpe
+            
+        # Stable Softmax
+        exp_metrics = np.exp(metrics - np.max(metrics))
+        weights = exp_metrics / np.sum(exp_metrics)
+        return weights
+
+    def route_kelly_cap(self, transition_prob: float, base_kelly: float) -> float:
+        """
+        Cap the maximum Kelly position size to max_kelly = 0.10 when HMM transition probability > 0.35.
+        """
+        if transition_prob > 0.35:
+            return min(base_kelly, 0.10)
+        return base_kelly
+
+    def vote(self, regime_id: int, specialist_preds: np.ndarray) -> float:
+        """
+        Computes the soft-weighted prediction consensus.
+        """
+        weights = self.get_weights(regime_id)
+        return float(np.dot(weights, specialist_preds))
+
+
 
 # === Default Regime Tag Map ===
 REGIME_TAGS = {
@@ -135,3 +204,33 @@ if __name__ == "__main__":
     print("🧠 Regime-Aware Routing Output:")
     for k, v in output.items():
         print(f"{k}: {v}")
+
+    print("\n🔬 Testing RegimeRouter:")
+    router = RegimeRouter(num_specialists=10, cold_start_min=5)
+    
+    # 1. Test Cold Start Fallback
+    specialist_preds = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
+    weights_cold = router.get_weights(regime_id=1)
+    print(f"Cold Start Weights (should be equal): {weights_cold}")
+    assert np.allclose(weights_cold, 0.1), "Cold start should default to equal weights."
+    
+    # 2. Feed performance data and test convergence
+    # Let's say Specialist 5 (index 4) and Specialist 8 (index 7) outperform others
+    for _ in range(10):
+        perf = np.random.normal(0.01, 0.01, size=10)
+        perf[4] = 0.05  # Specialist 5 is great
+        perf[7] = 0.04  # Specialist 8 is good
+        router.update_performance(regime_id=1, specialist_returns=perf)
+        
+    weights_warmed = router.get_weights(regime_id=1)
+    print(f"Warmed Weights (Specialist 5 and 8 should be highest): {weights_warmed}")
+    assert weights_warmed[4] > weights_warmed[0], "Specialist 5 weight should increase."
+    
+    # 3. Test Kelly Cap
+    kelly_cap_normal = router.route_kelly_cap(0.2, 0.25)
+    kelly_cap_transition = router.route_kelly_cap(0.4, 0.25)
+    print(f"Normal Kelly Cap (expected 0.25): {kelly_cap_normal}")
+    print(f"Transition Kelly Cap (expected 0.10): {kelly_cap_transition}")
+    assert kelly_cap_normal == 0.25, "Kelly should not be capped when transition probability <= 0.35"
+    assert kelly_cap_transition == 0.10, "Kelly should be capped to 0.10 when transition probability > 0.35"
+    print("✅ All RegimeRouter unit tests passed!")

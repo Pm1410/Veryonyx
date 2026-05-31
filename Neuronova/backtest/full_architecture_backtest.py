@@ -23,8 +23,13 @@ def kelly_position_size(confidence, rr, capital, max_kelly):
 def run_full_backtest(symbol="BTCUSDT", interval="15m"):
     print(f"🚀 Starting Full Architecture Backtest for {symbol} ({interval})...")
     capital = 10000.0
-    FEE = 0.00075
-    REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}  # FIXED THRESHOLDS based on user analysis
+    FEE = 0.0002
+    if symbol == "SOLUSDT":
+        REGIME_THRESHOLDS = {0: 0.72, 1: 0.72, 2: 0.72}
+        min_rr = 2.5
+    else:
+        REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}
+        min_rr = 2.0
     
     # 1. Load the REAL merged data (features + specialist OOF predictions)
     try:
@@ -52,7 +57,9 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
     # Generate Meta-King predictions in bulk for speed
     print("Generating Meta-King predictions...")
     try:
-        probs_all = meta_king.predict_proba(X_bt)
+        expected_cols = meta_king.feature_names_in_ if hasattr(meta_king, "feature_names_in_") else X_bt.columns
+        X_bt_filtered = X_bt[expected_cols]
+        probs_all = meta_king.predict_proba(X_bt_filtered)
         raw_probs = probs_all
     except Exception as e:
         print(f"Error predicting with Meta King: {e}")
@@ -103,15 +110,22 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
         if position is None:
             threshold = REGIME_THRESHOLDS.get(regime, 0.65)
             
-            # Kelly sizing
-            max_kelly = 0.10 if transition_prob > 0.35 else 0.20
+            # Regime-conditional base Cap: Bearish/Bullish get 0.25, Neutral gets 0.20
+            # Scale down base cap if transition probability is high (noisy regime change incoming)
+            base_cap = 0.25 if regime in (0, 2) else 0.20
+            max_kelly = base_cap * 0.5 if transition_prob > 0.35 else base_cap
             
             # TP/SL from ATR + structure
             direction = 1 if prob_up > prob_down else -1
             tp, sl, rr = compute_tpsl(row, direction=direction, price=price)
             
+            # Signal Stacking (HTF Trend Filter)
+            close_1h = float(row.get("close_1h", price))
+            ema_1h   = float(row.get("ema_50_1h", price))
+            trend_aligned = (direction == 1 and close_1h > ema_1h) or (direction == -1 and close_1h < ema_1h)
+
             # All gates must pass
-            if (confidence >= threshold and rr is not None and rr >= 2.0 and tp is not None):
+            if (confidence >= threshold and rr is not None and rr >= min_rr and tp is not None and trend_aligned):
                 size = kelly_position_size(confidence, rr, capital, max_kelly)
                 
                 position = {
@@ -217,7 +231,8 @@ def analyze_trades(trades):
 
 def build_expected_pnl_table(
     backtest_trades_df: pd.DataFrame,
-    output_path: str = "Neuronova/logs/backtest_expected_pnl_table.csv",
+    symbol: str = "BTCUSDT",
+    output_path: str = None,
 ) -> pd.DataFrame:
     """
     Groups Phase 10/11 backtest trades by regime + confidence bucket.
@@ -225,15 +240,9 @@ def build_expected_pnl_table(
     the backtest_expected_pnl field in the trade log.
 
     Call once after run_full_backtest() completes. Re-run if model is retrained.
-
-    Args:
-        backtest_trades_df: DataFrame returned by run_full_backtest() / analyze_trades().
-                            Must have columns: confidence, regime, pnl.
-        output_path: Where to write the lookup CSV.
-
-    Returns:
-        The computed lookup table as a DataFrame.
     """
+    if output_path is None:
+        output_path = os.path.join(PROJECT_ROOT, "Neuronova", "logs", f"backtest_expected_pnl_table_{symbol}.csv")
     df = backtest_trades_df.copy()
 
     # Bucket confidence into the 4 bands used during paper trading
@@ -296,7 +305,13 @@ def get_expected_pnl(regime: int, confidence: float, table: pd.DataFrame) -> flo
 
 
 if __name__ == "__main__":
-    result_df = run_full_backtest("BTCUSDT", "15m")
+    import argparse
+    parser = argparse.ArgumentParser(description="Run Full Architecture Backtest")
+    parser.add_argument("--symbol", type=str, default="BTCUSDT", help="Trading symbol (e.g. BTCUSDT, ETHUSDT, SOLUSDT)")
+    parser.add_argument("--interval", type=str, default="15m", help="Candle interval (e.g. 15m)")
+    args = parser.parse_args()
+
+    result_df = run_full_backtest(args.symbol, args.interval)
     if result_df is not None:
-        build_expected_pnl_table(result_df)
+        build_expected_pnl_table(result_df, symbol=args.symbol)
 

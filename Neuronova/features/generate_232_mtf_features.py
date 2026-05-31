@@ -26,26 +26,7 @@ def generate_232_features_for_symbol(symbol: str, base_timeframe: str = "15m", r
     df_base = pd.read_parquet(base_path)
     df_base = df_base.sort_values("timestamp").dropna()
 
-    # === [1.5] Load and Merge FinBERT Sentiment score ===
-    sentiment_path = os.path.join(root, "macro", "sentiment_score.csv")
-    if os.path.exists(sentiment_path):
-        try:
-            df_sent = pd.read_csv(sentiment_path)
-            df_sent["timestamp"] = pd.to_datetime(df_sent["timestamp"])
-            # Ensure df_base timestamp is datetime type
-            df_base["timestamp"] = pd.to_datetime(df_base["timestamp"])
-            df_base = pd.merge_asof(
-                df_base.sort_values("timestamp"),
-                df_sent.sort_values("timestamp"),
-                on="timestamp",
-                direction="backward"
-            )
-            # Check if 'value' column was added and rename it
-            if "value" in df_base.columns:
-                df_base = df_base.rename(columns={"value": "sentiment_score"})
-            print(f"🧠 Successfully merged sentiment feature for {symbol}")
-        except Exception as e:
-            print(f"[⚠️] Failed to merge sentiment in MTF: {e}")
+
 
     # === [2] Load higher TFs ===
     higher_tfs = ["1h", "4h", "1d"]

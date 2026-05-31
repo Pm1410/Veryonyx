@@ -163,7 +163,7 @@ def compute_weights(y):
 def get_objective(Xr, yr, weights, n_splits=3):
     def objective(trial):
         params = {
-            "iterations": trial.suggest_int("iterations", 200, 1000),
+            "iterations": trial.suggest_int("iterations", 200, 800),
             "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.1, log=True),
             "depth": trial.suggest_int("depth", 4, 8),
             "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1e-3, 15.0, log=True),
@@ -175,7 +175,6 @@ def get_objective(Xr, yr, weights, n_splits=3):
             "grow_policy": "Lossguide",
             "max_leaves": trial.suggest_int("max_leaves", 16, 256),
             "loss_function": "MultiClass",
-            "classes_count": 3,
             "eval_metric": "TotalF1",
             "task_type": "GPU",
             "devices": "0",
@@ -206,7 +205,7 @@ def get_objective(Xr, yr, weights, n_splits=3):
 
 # ================= TRAIN =================
 
-def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
+def train_catboost_final(symbol, interval, n_trials=8, n_splits=3):
     enforce_gpu()
     logging.info(f"\n🚀 Training Limit-Pushing CatBoost Organism for {symbol} {interval}")
 
@@ -246,7 +245,6 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
         p.update({
             "bootstrap_type": "Bernoulli",
             "loss_function": "MultiClass",
-            "classes_count": 3,
             "task_type": "GPU",
             "devices": "0",
             "class_weights": weights,
@@ -267,6 +265,19 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
         valid_eval_indices = []
 
         for fold, (train_idx, eval_idx) in enumerate(splits):
+            # Skip folds where train or eval split is missing any of the 3 classes
+            train_classes = set(yr.iloc[train_idx].unique())
+            eval_classes  = set(yr.iloc[eval_idx].unique())
+            required = {0, 1, 2}
+            if not required.issubset(train_classes):
+                missing = required - train_classes
+                logging.warning(f"Regime {r} Fold {fold}: train missing class(es) {missing} — skipping fold to avoid degenerate model.")
+                continue
+            if not required.issubset(eval_classes):
+                missing = required - eval_classes
+                logging.warning(f"Regime {r} Fold {fold}: eval missing class(es) {missing} — skipping fold.")
+                continue
+
             valid_eval_indices.extend(eval_idx)
             
             p["random_seed"] = 42 + fold
@@ -304,14 +315,9 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
             meta_rows.append(combined_meta)
             meta_targets.append(correct)
 
-            # Final gated soft output saving
-            mask = (
-                (conf > CONF_THRESH) &
-                (ent < ENTROPY_THRESH) &
-                (np.abs(spread) > 0.05)
-            )
-            out_probs_all.append(probs[mask])
-            out_idx_all.append(Xr.iloc[eval_idx].index[mask])
+            # Final soft output saving (preserve full data depth for Meta-Model)
+            out_probs_all.append(probs)
+            out_idx_all.append(Xr.iloc[eval_idx].index)
             
         feature_importances[r] = np.mean(regime_importances, axis=0)
 
@@ -325,7 +331,7 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
         meta_weight_dict = {0: mc_weights.get(0, 1.0), 1: mc_weights.get(1, 1.0)}
 
         meta = CatBoostClassifier(
-            iterations=1500,
+            iterations=800,
             depth=6,
             learning_rate=0.02,
             loss_function="Logloss",
@@ -348,12 +354,13 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
         else:
             meta.fit(meta_X, meta_y) 
 
+        os.makedirs(f"models/trained/Assets/{symbol}/{interval}/Classical ML/catboost_ensemble", exist_ok=True)
         joblib.dump({
             "models": models,
             "calibrators": calibrators,
             "meta": meta,
             "feature_columns": X.columns.tolist() 
-        }, f"models/trained/catboost_{symbol}_{interval}_regime.pkl")
+        }, f"models/trained/Assets/{symbol}/{interval}/Classical ML/catboost_ensemble/catboost_regime.pkl")
         logging.info(f"✅ Saved OOF Ensembles and High-dimensional Meta-Classifier")
     else:
         logging.warning("⚠️ Meta-classifier skipped due to empty OOF rows.")
@@ -377,8 +384,8 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
 
         out = f"data/processed/{symbol}/{interval}/soft_preds"
         os.makedirs(out, exist_ok=True)
-        df.to_csv(os.path.join(out, "catboost_oof.csv"), index=False)
-        logging.info(f"✅ Saved gated OOF probabilities to {out}/catboost_oof.csv")
+        df.to_parquet(os.path.join(out, "catboost_oof.parquet"), index=False)
+        logging.info(f"✅ Saved gated OOF probabilities to {out}/catboost_oof.parquet")
 
     logging.info("DONE")
 
@@ -386,10 +393,10 @@ def train_catboost_final(symbol, interval, n_trials=25, n_splits=4):
 if __name__=="__main__":
     import argparse
     p=argparse.ArgumentParser()
-    p.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    p.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
     p.add_argument("--interval", default="15m")
-    p.add_argument("--trials", type=int, default=25)
-    p.add_argument("--splits", type=int, default=4)
+    p.add_argument("--trials", type=int, default=8)
+    p.add_argument("--splits", type=int, default=3)
     a=p.parse_args()
 
     for s in a.symbols:

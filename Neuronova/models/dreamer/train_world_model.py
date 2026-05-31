@@ -136,8 +136,10 @@ def train_world_model_for(symbol: str, timeframe: str):
         _log.info(f"🧠 {symbol}-{timeframe} | Epoch {epoch+1}/{EPOCHS} | Loss: {total_loss:.4f}")
 
     # === Save Trained Model ===
+    model_dir = os.path.join(ROOT, "models", "trained", "Assets", symbol, timeframe, "Reinforcement Learning", "world_model")
+    os.makedirs(model_dir, exist_ok=True)
     model_filename = f"{symbol}_{timeframe}_world_model.pth"
-    model_path = os.path.join(OUTPUT_DIR, model_filename)
+    model_path = os.path.join(model_dir, model_filename)
     torch.save(world_model.state_dict(), model_path)
     _log.success(f"✅ World model saved: {model_path}")
 

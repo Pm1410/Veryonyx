@@ -31,13 +31,17 @@ original_grad = LogScore.grad
 
 def safe_grad(self, Y, natural=False):
     try:
-        return original_grad(self, Y, natural=natural)
+        res = original_grad(self, Y, natural=natural)
     except la.LinAlgError:
         grad = self.d_score(Y)
         metric = self.metric()
         jitter = np.eye(metric.shape[-1]) * 1e-6
         metric += jitter
-        return np.linalg.solve(metric, grad[..., None])[..., 0]
+        res = np.linalg.solve(metric, grad[..., None])[..., 0]
+        
+    # Clip and remove NaNs to prevent XGBRegressor from crashing (Label contains NaN/infinity)
+    res = np.nan_to_num(res, nan=0.0, posinf=1e4, neginf=-1e4)
+    return np.clip(res, -1e4, 1e4)
 
 LogScore.grad = safe_grad
 
@@ -206,7 +210,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
     splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
     
-    models_dir = f"models/trained/{symbol}/{interval}/ngboost_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/ngboost_ensemble"
     os.makedirs(models_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X), 3))
@@ -280,8 +284,8 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/ngboost_ensemble_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/ngboost_ensemble_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     
     logging.info(f"✅ Saved True Multi-Class OOF Probabilities logically bridging to the Meta King at {out_file}")
 

@@ -95,7 +95,7 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     return X, y
 
 # === Main Pipeline ===
-def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_splits=4):
+def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=8, n_splits=3):
     enforce_gpu()
     logging.info(f"\n🚀 Forging Ultimate Limit-Pushing XGBoost Council Member for {symbol}_{interval}")
     
@@ -125,7 +125,7 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_sp
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 20.0, log=True),
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-4, 20.0, log=True),
             "gamma": trial.suggest_float("gamma", 0.0, 10.0),
-            "n_estimators": trial.suggest_int("n_estimators", 250, 2500)
+            "n_estimators": trial.suggest_int("n_estimators", 200, 1500)
         }
 
         # Faster 3-fold evaluation during tuning
@@ -136,6 +136,13 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_sp
             X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]
             X_va, y_va = X.iloc[va_idx], y.iloc[va_idx]
             sw_tr = global_sample_weights[tr_idx]
+
+            # Inject dummy rows for any missing class to prevent degenerate folds
+            for c in [0, 1, 2]:
+                if c not in y_tr.values:
+                    X_tr = pd.concat([X_tr, X_tr.iloc[[0]]], ignore_index=True)
+                    y_tr = pd.concat([y_tr, pd.Series([c])], ignore_index=True)
+                    sw_tr = np.append(sw_tr, 1.0)
 
             model = xgb.XGBClassifier(**params)
             model.fit(
@@ -169,7 +176,7 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_sp
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
     splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
     
-    model_dir = f"models/trained/{symbol}/{interval}/xgb_ensemble"
+    model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/xgb_ensemble"
     os.makedirs(model_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X), 3))
@@ -181,6 +188,14 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_sp
         X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]
         X_va, y_va = X.iloc[va_idx], y.iloc[va_idx]
         sw_tr = global_sample_weights[tr_idx]
+
+        # Inject dummy rows for any missing class to prevent degenerate folds
+        for c in [0, 1, 2]:
+            if c not in y_tr.values:
+                logging.warning(f"XGB Fold {fold}: train missing class {c} — injecting dummy row.")
+                X_tr = pd.concat([X_tr, X_tr.iloc[[0]]], ignore_index=True)
+                y_tr = pd.concat([y_tr, pd.Series([c])], ignore_index=True)
+                sw_tr = np.append(sw_tr, 1.0)
         
         logging.info(f"Training Deep Fold {fold+1}/{n_splits}...")
         
@@ -230,8 +245,8 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=25, n_sp
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/xgb_ensemble_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/xgb_ensemble_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     
     logging.info(f"✅ Saved OOF Probabilities dynamically routing to the King Meta-Model: {out_file}")
 
@@ -241,8 +256,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--symbols", nargs='+', default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--trials", type=int, default=25)
-    parser.add_argument("--splits", type=int, default=4)
+    parser.add_argument("--trials", type=int, default=8)
+    parser.add_argument("--splits", type=int, default=3)
     args = parser.parse_args()
 
     for sym in args.symbols:

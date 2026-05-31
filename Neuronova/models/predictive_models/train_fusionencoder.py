@@ -7,16 +7,17 @@ import pandas as pd
 import sys
 import os
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 os.chdir(PROJECT_ROOT)
 sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "Neuronova"))
 
 from utils.logger import logger as _log
-from models.evolutionary.darwin_loop import load_config
+from models.evolutionary.evaluate_darwin_agent import load_config
 from models.dreamer.dreamer_rl_agent import load_df_dict
 from models.reinforcement_learning.simulate_rl_env import MultiTFMultiSymbolEnv
 
-CONFIG_PATH = "config/dreamer_config.yaml"
+CONFIG_PATH = "Neuronova/config/dreamer_config.yaml"
 
 class FusionEncoder(nn.Module):
     def __init__(self, input_dim, output_dim=22):
@@ -34,8 +35,16 @@ class FusionEncoder(nn.Module):
             nn.ReLU(),
             nn.Linear(128, output_dim),
         )
+        self.decoder = nn.Sequential(
+            nn.Linear(output_dim, 128),
+            nn.ReLU(),
+            nn.Linear(128, input_dim)
+        )
     def forward(self, x):
         return self.net(x)
+    def reconstruct(self, x):
+        latent = self.net(x)
+        return self.decoder(latent)
 
 class EnvFusionDataset(Dataset):
     def __init__(self, env: MultiTFMultiSymbolEnv, max_samples=100000):
@@ -64,7 +73,7 @@ class EnvFusionDataset(Dataset):
         obs = self.obs_list[idx]
         return torch.tensor(obs, dtype=torch.float32), torch.tensor(obs, dtype=torch.float32)
 
-def load_df_dict_fixed(symbol_timeframes, base_path="data"):
+def load_df_dict_fixed(symbol_timeframes, base_path="Neuronova/data"):
     df_dict = {}
     for symbol, timeframes in symbol_timeframes.items():
         df_dict[symbol] = {}
@@ -88,7 +97,8 @@ def load_df_dict_fixed(symbol_timeframes, base_path="data"):
             # Final check
             if 'close' not in df.columns:
                 raise ValueError(f"❌ 'close' column missing after processing for {symbol}-{tf}")
-            df_dict[symbol][tf] = df.astype(np.float32)
+            df = df.select_dtypes(include=[np.number]).astype(np.float32)
+            df_dict[symbol][tf] = df
     return df_dict
 
 def load_imagined_data_fixed(imagined_paths):
@@ -97,16 +107,34 @@ def load_imagined_data_fixed(imagined_paths):
         imagined_data[sym] = {}
         if isinstance(tf_map, dict):
             for tf, path in tf_map.items():
-                path = str(path).replace(".csv", ".parquet")
-                if not os.path.exists(path):
-                    raise FileNotFoundError(f"Imagined latent file not found: {path}")
-                df = pd.read_parquet(path)
+                path_str = str(path)
+                # Check for parquet and fallback to csv, or vice versa
+                if not os.path.exists(path_str):
+                    alt_path = path_str.replace(".csv", ".parquet") if path_str.endswith(".csv") else path_str.replace(".parquet", ".csv")
+                    if os.path.exists(alt_path):
+                        path_str = alt_path
+                    else:
+                        # try prepending Neuronova/ if running from project root
+                        alt_path2 = os.path.join("Neuronova", path_str)
+                        if os.path.exists(alt_path2):
+                            path_str = alt_path2
+                        else:
+                            alt_path3 = os.path.join("Neuronova", alt_path)
+                            if os.path.exists(alt_path3):
+                                path_str = alt_path3
+                            else:
+                                raise FileNotFoundError(f"Imagined latent file not found: {path_str} (tried alternatives)")
+                
+                if path_str.endswith(".parquet"):
+                    df = pd.read_parquet(path_str)
+                else:
+                    df = pd.read_csv(path_str)
                 # Ensure DataFrame and drop extra/confidence col
                 if 'confidence' in df.columns:
                     df = df.drop(columns=['confidence'])
                 if df.columns[-1].startswith("Unnamed"):
                     df = df.iloc[:, :-1]
-                imagined_data[sym][tf] = df.astype(np.float32)
+                imagined_data[sym][tf] = df.select_dtypes(include=[np.number]).astype(np.float32)
                 _log.info(f"Loaded imagined samples from {sym}_{tf}: shape {df.shape}")
         else:
             raise ValueError(f"Expected dict for symbol {sym} in imagined_data_per_symbol")
@@ -151,11 +179,11 @@ def train_fusion_encoder_with_env(real_data, imagined_data, symbol_timeframes, d
                 continue
             optimizer.zero_grad()
             with autocast(device_type="cuda", dtype=torch.float16):
-                encoded = encoder(batch_x)
-                if torch.isnan(encoded).any():
+                reconstructed = encoder.reconstruct(batch_x)
+                if torch.isnan(reconstructed).any():
                     _log.warning("NaN detected in model outputs, skipping batch")
                     continue
-                loss = criterion(encoded, batch_y[:, : encoded.shape[1]])
+                loss = criterion(reconstructed, batch_y)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(encoder.parameters(), max_norm=1.0)
@@ -164,13 +192,16 @@ def train_fusion_encoder_with_env(real_data, imagined_data, symbol_timeframes, d
             total_loss += loss.item()
         _log.info(f"Epoch {epoch+1}/{epochs}: Loss {total_loss / len(dataloader):.6f}")
     encoder.eval()
-    os.makedirs("models/trained", exist_ok=True)
-    torch.save(encoder.state_dict(), "models/trained/fusion_encoder_weights.pth")
+    models_dir = "Neuronova/models/trained/Assets/Global/Predictive Models/fusion_encoder"
+    os.makedirs(models_dir, exist_ok=True)
+    encoder_state_dict = {f"net.{k}": v for k, v in encoder.net.state_dict().items()}
+    torch.save(encoder_state_dict, f"{models_dir}/fusion_encoder_weights.pth")
     _log.info("FusionEncoder weights saved.")
 
     return encoder
 
 if __name__ == "__main__":
+    os.chdir(PROJECT_ROOT)
     config = load_config(config_path=CONFIG_PATH)
     symbol_timeframes = config.get("symbol_timeframes", config.get("data", {}).get("symbol_timeframes"))
     if not symbol_timeframes:

@@ -8,6 +8,7 @@ import pandas as pd
 import time
 import warnings
 import logging
+import json
 from datetime import datetime
 from copy import deepcopy
 from sklearn.metrics import classification_report, accuracy_score, log_loss
@@ -199,13 +200,22 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
 
     df = pd.read_parquet(data_path)
     df = df[df["target"].isin([0, 1, 2])].dropna().reset_index(drop=True)
-    df = df.astype({c: np.float32 for c in df.columns if c not in ["timestamp", "symbol"]})
+    # Only cast numeric columns to float32 — avoids crashing on stray datetime/string columns
+    # (e.g. a 'datetime' column present in some symbols' labeled.parquet)
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    df[numeric_cols] = df[numeric_cols].astype(np.float32)
     
-    features = [c for c in df.columns if c not in [
-        "timestamp", "target", "target_3class", "target_binary", "symbol", "future_return", "tp_hit", "sl_hit", "meta_action", 
-        "reward", "pnl", "conf_score", "tp_price", "sl_price",
+    # Build feature list from ONLY numeric columns — prevents any stray string/datetime column
+    # from reaching StandardScaler. The name-based exclusion list handles target/meta columns.
+    _exclude = {
+        "timestamp", "target", "target_3class", "target_binary", "symbol", "future_return",
+        "tp_hit", "sl_hit", "meta_action", "reward", "pnl", "conf_score", "tp_price", "sl_price",
         "hit_both", "target_hit", "stop_hit", "tp_return", "sl_return", "ehp"
-    ] and not c.startswith("pad_")]  # exclude all-zero pad_* (std=0 → NaN in StandardScaler)
+    }
+    features = [
+        c for c in numeric_cols
+        if c not in _exclude and not c.startswith("pad_")
+    ]
     
     X_raw, y_raw = df[features].values, df["target"].astype(int).values
     scaler = StandardScaler()
@@ -280,8 +290,14 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
     # === DEEP OOF ENSEMBLING + MC DROPOUT EVALUATION ===
     splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=20)
     
-    models_dir = f"models/trained/{symbol}/{interval}/neuralode_ensemble"
+    models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/neuralode_ensemble"
     os.makedirs(models_dir, exist_ok=True)
+    
+    # Save architecture params for live inference
+    best_params["input_dim"] = X_seq.shape[2]
+    best_params["seq_len"] = seq_len
+    with open(f"{models_dir}/neuralode_params.json", "w") as f:
+        json.dump(best_params, f, indent=4)
     
     oof_probs = np.zeros((len(X_seq), 3))
     valid_eval_indices = []
@@ -350,8 +366,8 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/augmentedode_transformer_oof.csv"
-    df_preds.to_csv(out_file, index=False)
+    out_file = f"{pred_out_path}/augmentedode_transformer_oof.parquet"
+    df_preds.to_parquet(out_file, index=False)
     
     logging.info(f"✅ Saved Deep OOF Continuous-MC Epistemic Probabilities: {out_file}")
 

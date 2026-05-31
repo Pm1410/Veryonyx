@@ -2,6 +2,7 @@ import os
 import sys
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 import pandas as pd
 from torch.utils.data import DataLoader
@@ -58,6 +59,54 @@ class VICRegLoss(nn.Module):
         return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
 
 
+# === Supervised Contrastive Loss (SupCon) ===
+class SupConLoss(nn.Module):
+    def __init__(self, temperature=0.07):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, features, labels):
+        device = features.device
+        batch_size = features.shape[0]
+        
+        # Normalize features
+        features = F.normalize(features, p=2, dim=1)
+        
+        # Compute cosine similarity matrix
+        similarity_matrix = torch.matmul(features, features.T) / self.temperature
+        
+        # For numerical stability
+        logits_max, _ = torch.max(similarity_matrix, dim=1, keepdim=True)
+        logits = similarity_matrix - logits_max.detach()
+        
+        # Create mask for identical samples (self-similarity)
+        mask = torch.eye(batch_size, dtype=torch.float32, device=device)
+        
+        # Find which samples share the same label
+        labels = labels.contiguous().view(-1, 1)
+        label_mask = torch.eq(labels, labels.T).float().to(device)
+        
+        # Mask out self-contrast
+        mask_self_out = 1 - mask
+        logits_mask = mask_self_out
+        
+        # Positive mask: same label, excluding self
+        pos_mask = label_mask * mask_self_out
+        
+        # Exclude self-similarity from logits
+        exp_logits = torch.exp(logits) * logits_mask
+        
+        # Denominator: sum of exponentiated logits
+        log_prob = logits - torch.log(exp_logits.sum(1, keepdim=True) + 1e-8)
+        
+        # Mean log probability over positive samples
+        mean_log_prob_pos = (pos_mask * log_prob).sum(1) / (pos_mask.sum(1) + 1e-8)
+        
+        # Loss is negative mean log prob
+        loss = -mean_log_prob_pos.mean()
+        return loss
+
+
 # === Clean input to 232 features
 def trim_input_columns(df, expected_dim=232):
     ignore_cols = [
@@ -101,6 +150,15 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
 
     # === Load + Trim Data
     df = pd.read_parquet(input_path)
+    
+    # === Extract Latent Regimes for SupCon contrastive loss
+    if "latent_regime" in df.columns:
+        regimes = df["latent_regime"].values.astype(np.int64)
+        _log(f"🧠 Found latent_regime labels for supervised contrastive loss.")
+    else:
+        regimes = None
+        _log(f"⚠️ No latent_regime labels found. Falling back to pure VICReg.")
+        
     df_trimmed = trim_input_columns(df, expected_dim=input_dim)
     data = df_trimmed.values.astype(np.float32)
 
@@ -108,7 +166,7 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
     scaler_data = StandardScaler()
     data_scaled = scaler_data.fit_transform(data)
 
-    dataset = SequenceDataset(data_scaled, sequence_len)
+    dataset = SequenceDataset(data_scaled, sequence_len, regimes=regimes)
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
@@ -128,13 +186,22 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
 
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
     loss_fn = VICRegLoss()
+    supcon_loss_fn = SupConLoss()
+    CONTRASTIVE_WEIGHT = 0.3
 
     # === Training Loop
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
 
-        for x in tqdm(loader, desc=f"📚 Epoch {epoch}/{epochs}"):
+        for batch in tqdm(loader, desc=f"📚 Epoch {epoch}/{epochs}"):
+            if isinstance(batch, (list, tuple)):
+                x, labels = batch
+                labels = labels.to(device)
+            else:
+                x = batch
+                labels = None
+
             x1 = x.clone().to(device).float()
             x2 = x.clone().to(device).float()
 
@@ -143,7 +210,15 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
 
                 z1 = model(x1)
                 z2 = model(x2)
-                loss = loss_fn(z1, z2)
+                vic_loss = loss_fn(z1, z2)
+                
+                if labels is not None:
+                    z_concat = torch.cat([z1, z2], dim=0)
+                    labels_concat = torch.cat([labels, labels], dim=0)
+                    contrastive_loss = supcon_loss_fn(z_concat, labels_concat)
+                    loss = vic_loss + CONTRASTIVE_WEIGHT * contrastive_loss
+                else:
+                    loss = vic_loss
 
             scaler.scale(loss).backward()
             scaler.step(optimizer)
@@ -152,7 +227,7 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
             total_loss += loss.item()
 
         avg_loss = total_loss / len(loader)
-        _log(f"📉 Epoch {epoch} | Avg VICReg Loss: {avg_loss:.6f}")
+        _log(f"📉 Epoch {epoch} | Avg Total Loss: {avg_loss:.6f}")
 
     # === Save Model
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -184,7 +259,7 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
     all_features = np.concatenate(all_features, axis=0)
     
     # Save to the specific path expected by train_lstm.py and train_transformer.py
-    feature_dir = os.path.join(ROOT_DIR, "models", "deep", "ssl")
+    feature_dir = os.path.join(ROOT_DIR, "models", "trained", "Assets", symbol, timeframe, "Representation Learning", "ssl_encoder")
     os.makedirs(feature_dir, exist_ok=True)
     feature_path = os.path.join(feature_dir, f"encoder_{symbol}_{timeframe}_features.npy")
     np.save(feature_path, all_features)

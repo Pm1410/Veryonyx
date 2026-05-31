@@ -1,8 +1,8 @@
 # === Encoder (SSL Pretraining) ===
 encoder:
   use_ssl_encoder: true
-  input_dim: 232
-  output_dim: 128
+  input_dim: 250
+  output_dim: 64
   sequence_len: 30
   batch_size: 1024
   epochs: 40
@@ -51,8 +51,8 @@ ppo:
   intervals:
     - 15m
   use_ssl_encoder: true
-  policy_path: models/trained/dreamer_ppo_policy.pth
-  value_path: models/trained/dreamer_ppo_value.pth
+  policy_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth
+  value_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth
 
 # === Joint Training ===
 joint:
@@ -76,9 +76,9 @@ imagination:
 
 # === Environment ===
 env:
-  raw_input_dim: 232
+  raw_input_dim: 250
   use_ssl_encoder: true
-  observation_dim: 128
+  observation_dim: 64
   action_space: 3
 
 # === Reward Shaper ===
@@ -106,8 +106,8 @@ paths:
   ppo_policy_path: models_trained/optuna/ppo_policy.pth
   ppo_value_path: models_trained/optuna/ppo_value.pth
 
-  ppo_policy: "Neuronova/models/trained/dreamer_ppo_policy.pth"
-  ppo_value: "Neuronova/models/trained/dreamer_ppo_value.pth"
+  ppo_policy: "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth"
+  ppo_value: "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth"
   imagined_data_per_symbol:
     BTCUSDT:
       15m: "Neuronova/data/BTCUSDT/15m/imagined_latents.csv"

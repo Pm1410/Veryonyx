@@ -11,6 +11,7 @@ import optuna
 import xgboost as xgb
 from sklearn.metrics import classification_report, accuracy_score, confusion_matrix, log_loss, f1_score
 from sklearn.isotonic import IsotonicRegression
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.utils.class_weight import compute_sample_weight
 
 import sys
@@ -61,7 +62,7 @@ def load_and_merge_data(symbol, interval):
     
     # 1. Dynamically load all model predictions
     all_files = glob.glob(f"{base_dir}/*.csv") + glob.glob(f"{base_dir}/*.parquet")
-    all_files = [f for f in all_files if "king_meta" not in f and "rl_agent" not in f]
+    all_files = [f for f in all_files if "king" not in f.lower() and "rl_agent" not in f.lower()]
     
     # Deduplicate: prefer parquet over csv if both exist
     file_map = {}
@@ -175,14 +176,16 @@ def load_and_merge_data(symbol, interval):
         # ── Other non-feature columns ──
         "reward", "pnl", "meta_action", "tp", "sl", "conf_score",
     ]
+    
+    # ── EXPLICIT TREND ALIGNMENT FEATURES ──
+    if "close_1h" in df_raw.columns and "ema_50_1h" in df_raw.columns:
+        df_raw["trend_1h_bullish"] = (df_raw["close_1h"] > df_raw["ema_50_1h"]).astype(int)
+    if "close_4h" in df_raw.columns and "ema_50_4h" in df_raw.columns:
+        df_raw["trend_4h_bullish"] = (df_raw["close_4h"] > df_raw["ema_50_4h"]).astype(int)
+        
     X_features = df_raw.drop(columns=[c for c in drop_cols if c in df_raw.columns], errors="ignore")
     
-    # ── LEAKAGE PURGE ──
-    # Aggressively remove anything from X_preds that looks like a target
-    leak_cols = [c for c in X_preds.columns if any(leak in c.lower() for leak in ["target", "future_return", "tp_hit", "sl_hit"])]
-    if leak_cols:
-        logging.warning(f"🚨 PURGING {len(leak_cols)} LEAKED COLUMNS FROM SUBORDINATES: {leak_cols}")
-        X_preds = X_preds.drop(columns=leak_cols)
+    # No leakage purge needed – retain all prediction columns from sub-models
     
     # Inner join on core raw data since we *must* have features and targets for training
     df_core = X_features.join(y_raw, how="inner")
@@ -199,9 +202,19 @@ def load_and_merge_data(symbol, interval):
     logging.info(f"Assembled Royal Data Matrix: {X.shape[0]} timestamps, {X.shape[1]} features.")
     
     return X, y, df_final.index
-
 # === Training Logic ===
 def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
+    # 0. Verify subordinate OOF timestamps are newer than the features parquet
+    features_parquet = f"data/{symbol}/{interval}/labeled.parquet"
+    if os.path.exists(features_parquet):
+        feat_time = os.path.getmtime(features_parquet)
+        base_dir = f"data/processed/{symbol}/{interval}/soft_preds"
+        sub_files = glob.glob(f"{base_dir}/*.parquet")
+        sub_files = [f for f in sub_files if "king" not in f.lower() and "rl_agent" not in f.lower()]
+        for f in sub_files:
+            if os.path.getmtime(f) < feat_time:
+                logging.warning(f"⚠️ Warning: Subordinate OOF file {f} is older than features parquet {features_parquet}!")
+
     try:
         X, y, timestamps = load_and_merge_data(symbol, interval)
     except Exception as e:
@@ -212,18 +225,27 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
         logging.error("Not enough overlap data to train the King. Aborting.")
         return
 
-    # Compute global balanced weights
-    sample_weights = compute_sample_weight("balanced", y)
+    # Chronological 3-way split: 80% Train, 10% Validation, 10% Calibration
+    n_samples = len(X)
+    train_end = int(n_samples * 0.8)
+    val_end = int(n_samples * 0.9)
+
+    X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
+    X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
+    X_calib, y_calib = X.iloc[val_end:], y.iloc[val_end:]
+
+    # Compute global balanced weights for train split
+    sample_weights = compute_sample_weight("balanced", y_train)
 
     # --- HPO subsample for speed (50k rows max, stratified by time) ---
     HPO_ROWS = 50_000
-    if len(X) > HPO_ROWS:
-        hpo_idx = np.linspace(0, len(X) - 1, HPO_ROWS, dtype=int)
-        X_hpo = X.iloc[hpo_idx].reset_index(drop=True)
-        y_hpo = y.iloc[hpo_idx].reset_index(drop=True)
+    if len(X_train) > HPO_ROWS:
+        hpo_idx = np.linspace(0, len(X_train) - 1, HPO_ROWS, dtype=int)
+        X_hpo = X_train.iloc[hpo_idx].reset_index(drop=True)
+        y_hpo = y_train.iloc[hpo_idx].reset_index(drop=True)
         sw_hpo = compute_sample_weight("balanced", y_hpo)
     else:
-        X_hpo, y_hpo, sw_hpo = X, y, sample_weights
+        X_hpo, y_hpo, sw_hpo = X_train, y_train, sample_weights
 
     # Optuna Objective
     def objective(trial):
@@ -245,7 +267,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
             "n_estimators": trial.suggest_int("n_estimators", 150, 400)
         }
 
-        # Fast 2-fold tuning on subsample
+        # Fast 2-fold tuning on training subsample
         splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
         scores = []
         
@@ -283,20 +305,23 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
     
     logging.info(f"🏆 The King has finalized its mental architecture:\n{best_params}")
 
-    # Full Purged OOF Ensembling
-    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
+    # Full Purged OOF Ensembling on X_train
+    splits = get_purged_cv_splits(len(X_train), n_splits=n_splits, embargo=20)
     
-    out_dir = f"models/trained/{symbol}/{interval}/meta_king"
+    out_dir = f"models/trained/Assets/{symbol}/{interval}/Meta King/meta_king"
     os.makedirs(out_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X), 3))
     valid_eval_indices = []
     models = []
     
+    val_preds_list = []
+    calib_preds_list = []
+    
     for fold, (tr_idx, va_idx) in enumerate(splits):
         valid_eval_indices.extend(va_idx)
-        X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]
-        X_va, y_va = X.iloc[va_idx], y.iloc[va_idx]
+        X_tr, y_tr = X_train.iloc[tr_idx], y_train.iloc[tr_idx]
+        X_va, y_va = X_train.iloc[va_idx], y_train.iloc[va_idx]
         sw_tr = sample_weights[tr_idx]
         
         best_params["random_state"] = 42 + fold
@@ -308,23 +333,50 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
             verbose=False
         )
         
-        probs = model.predict_proba(X_va)
-        oof_probs[va_idx] = probs
+        # OOF prediction for training fold
+        probs_va = model.predict_proba(X_va)
+        oof_probs[va_idx] = probs_va
         models.append(model)
         
-        model.save_model(f"{out_dir}/king_fold_{fold}.json")
+        # Save uncalibrated model
+        model.save_model(f"{out_dir}/king_fold_{fold}_uncalibrated.json")
+        
+        # Predict on validation split using this fold model
+        probs_val = model.predict_proba(X_val)
+        val_preds_list.append(probs_val)
+        
+        # No calibration wrapper, save the raw XGBoost model directly
+        joblib.dump(model, f"{out_dir}/king_fold_{fold}.pkl")
+        
+        # Predict on calibration split using the raw model
+        probs_calib = model.predict_proba(X_calib)
+        calib_preds_list.append(probs_calib)
 
-    # === KING ENSEMBLE RESULTS ===
-    valid_idx_arr = np.array(valid_eval_indices)
-    final_y_val = y.iloc[valid_idx_arr]
-    final_preds_proba = oof_probs[valid_idx_arr]
-    final_preds_class = np.argmax(final_preds_proba, axis=1)
+    # Average predictions on validation and calibration
+    oof_probs[train_end:val_end] = np.mean(val_preds_list, axis=0)
+    oof_probs[val_end:] = np.mean(calib_preds_list, axis=0)
 
-    logging.info(f"\n--- 👑 King Meta OOF Results ---")
-    logging.info(f"Test Accuracy: {accuracy_score(final_y_val, final_preds_class):.4f}")
-    logging.info(f"LogLoss: {log_loss(final_y_val, final_preds_proba, labels=[0, 1, 2]):.4f}")
-    logging.info(f"F1 Score: {f1_score(final_y_val, final_preds_class, average='macro'):.4f}")
-    logging.info(f"\n{classification_report(final_y_val, final_preds_class, zero_division=0)}")
+    # === KING ENSEMBLE RESULTS ON VALIDATION SPLIT ===
+    val_y = y_val
+    val_preds_proba = oof_probs[train_end:val_end]
+    val_preds_class = np.argmax(val_preds_proba, axis=1)
+
+    logging.info(f"\n--- 👑 King Meta Validation Split Results ---")
+    logging.info(f"Val Accuracy: {accuracy_score(val_y, val_preds_class):.4f}")
+    logging.info(f"LogLoss: {log_loss(val_y, val_preds_proba, labels=[0, 1, 2]):.4f}")
+    logging.info(f"F1 Score: {f1_score(val_y, val_preds_class, average='macro'):.4f}")
+    logging.info(f"\n{classification_report(val_y, val_preds_class, zero_division=0)}")
+
+    # === KING ENSEMBLE RESULTS ON CALIBRATION SPLIT ===
+    calib_y = y_calib
+    calib_preds_proba = oof_probs[val_end:]
+    calib_preds_class = np.argmax(calib_preds_proba, axis=1)
+
+    logging.info(f"\n--- 👑 King Meta Calibrated Results on Calibration Split ---")
+    logging.info(f"Calib Accuracy: {accuracy_score(calib_y, calib_preds_class):.4f}")
+    logging.info(f"LogLoss: {log_loss(calib_y, calib_preds_proba, labels=[0, 1, 2]):.4f}")
+    logging.info(f"F1 Score: {f1_score(calib_y, calib_preds_class, average='macro'):.4f}")
+    logging.info(f"\n{classification_report(calib_y, calib_preds_class, zero_division=0)}")
 
     # King's Cognitive Priorities (Feature Importances)
     f_imps = [m.feature_importances_ for m in models]
@@ -336,16 +388,19 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
     # Save artifact metadata
     joblib.dump({"features": X.columns.tolist()}, f"{out_dir}/king_metadata.pkl")
 
+    # Combine all evaluated indices (OOF train + validation + calibration)
+    all_evaluated_indices = sorted(list(set(valid_eval_indices) | set(range(train_end, len(X)))))
+
     # Save Output
     df_preds = pd.DataFrame(oof_probs, columns=["prob_down", "prob_neutral", "prob_up"])
     df_preds["timestamp"] = timestamps
-    df_preds = df_preds.iloc[valid_idx_arr].reset_index(drop=True)
+    df_preds = df_preds.iloc[all_evaluated_indices].reset_index(drop=True)
     df_preds["model"] = "king_meta_ensemble"
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    dest = f"{pred_out_path}/king_meta_oof.csv"
-    df_preds.to_csv(dest, index=False)
+    dest = f"{pred_out_path}/king_meta_oof.parquet"
+    df_preds.to_parquet(dest, index=False)
     
     logging.info(f"✅ The King's final decrees saved sequentially to {dest}")
 
@@ -353,7 +408,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)

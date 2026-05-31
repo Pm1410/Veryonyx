@@ -79,17 +79,28 @@ def train_regime_hmm_organism(symbol="BTCUSDT", interval="15m", n_components=3):
     # Stationary Hidden Markov Model
     hmm = GaussianHMM(
         n_components=n_components, 
-        covariance_type="diag", 
-        n_iter=200, 
+        covariance_type="full", 
+        n_iter=300, 
+        init_params="mc",      # auto-initialize means and covariances, NOT start/trans
+        params="stmc",
         random_state=42,
         verbose=False
     )
+    
+    if n_components == 3:
+        # Force balanced starting state distribution
+        hmm.startprob_ = np.array([0.33, 0.34, 0.33])
+        hmm.transmat_ = np.array([
+            [0.85, 0.10, 0.05],
+            [0.10, 0.80, 0.10],
+            [0.05, 0.15, 0.80],
+        ])
     
     logging.info(f"🚀 Fitting HMM with {n_components} hidden states...")
     hmm.fit(X_scaled)
     
     # Save the HMM and Scaler
-    model_dir = f"models/trained/{symbol}/{interval}/regime_hmm"
+    model_dir = f"models/trained/Assets/{symbol}/{interval}/Market Intelligence/regime_hmm"
     os.makedirs(model_dir, exist_ok=True)
     joblib.dump(hmm, f"{model_dir}/hmm_model.pkl")
     joblib.dump(scaler, f"{model_dir}/hmm_scaler.pkl")
@@ -108,9 +119,9 @@ def train_regime_hmm_organism(symbol="BTCUSDT", interval="15m", n_components=3):
     # Save to soft_preds so the Meta-Model can consume it like any other model
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
-    df_preds.to_csv(f"{pred_out_path}/regime_hmm_oof.csv", index=False)
+    df_preds.to_parquet(f"{pred_out_path}/regime_hmm_oof.parquet", index=False)
     
-    logging.info(f"✅ Saved Regime HMM OOF (State Probabilities) to {pred_out_path}/regime_hmm_oof.csv")
+    logging.info(f"✅ Saved Regime HMM OOF (State Probabilities) to {pred_out_path}/regime_hmm_oof.parquet")
 
 
 if __name__ == "__main__":

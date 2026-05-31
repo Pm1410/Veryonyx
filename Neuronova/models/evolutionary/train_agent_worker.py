@@ -62,6 +62,7 @@ def load_meta_config(agent_path):
 def patch_config_defaults(config, agent_path, agent_id):
     config["agent_id"] = agent_id
     config["agent_path"] = agent_path
+    config["device"] = "cuda" if torch.cuda.is_available() else "cpu"
 
     config.setdefault("paths", {})
     paths = config["paths"]
@@ -78,10 +79,10 @@ def patch_config_defaults(config, agent_path, agent_id):
     config["ppo"].setdefault("policy_path", paths["ppo_policy"])
     config["ppo"].setdefault("value_path", paths["ppo_value"])
     config["ppo"].setdefault("batch_size", 96)
-    config["ppo"].setdefault("epochs", 80)
+    config["ppo"].setdefault("epochs", 20)
     config["ppo"].setdefault("lr", 0.00027)
 
-    config.setdefault("epochs", 100)
+    config.setdefault("epochs", 25)
     config.setdefault("lr", 0.00025)
     config.setdefault("gamma", 0.965)
 

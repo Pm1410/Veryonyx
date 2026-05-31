@@ -17,8 +17,8 @@ REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
 MODELS_DIR = "Neuronova/models_trained"
 GRAVEYARD_DIR = "Neuronova/models/evolutionary/graveyard"
 SNAPSHOT_DIR = "Neuronova/models/evolutionary/snapshots"
-MAX_POPULATION = 10
-TOP_K = 5
+MAX_POPULATION = 6
+TOP_K = 3
 MIN_SCORE = 0.65
 
 

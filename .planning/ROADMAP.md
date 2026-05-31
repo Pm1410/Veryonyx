@@ -184,10 +184,10 @@ Plans:
 **Goal:** Build the Neuronova Command Dashboard — a FastAPI + WebSocket backend + glassmorphism single-page UI that replaces the terminal entirely. Monitor live BTC/ETH/SOL positions in real-time, view trade history and KPIs, start/stop runners per symbol, trigger full or per-specialist retraining, and watch live stdout logs — all from a browser tab.
 **Requirements**: FastAPI backend reads active_position.json + monthly CSV logs; WebSocket pushes state every 2s; process manager spawns/kills runners and training scripts; dark glassmorphism design (#0a0e1a base, neon cyan/green/red, frosted glass cards, Chart.js equity curve).
 **Depends on:** Phase 13
-**Plans:** 1 plan
+**Plans:** 1/1 plans complete
 
 Plans:
-- [ ] 14-01: Full dashboard — backend (FastAPI+WebSocket+ProcessManager) + frontend (glassmorphism UI, symbol cards, KPI bar, equity curve, trade table, control panel, log panel) [.planning/phases/14-interactive-trading-dashboard-real-time-trade-monitoring-control-center-retraining-hub/14-01-PLAN.md]
+- [x] 14-01: Full dashboard — backend (FastAPI+WebSocket+ProcessManager) + frontend (glassmorphism UI, symbol cards, KPI bar, equity curve, trade table, control panel, log panel) [.planning/phases/14-interactive-trading-dashboard-real-time-trade-monitoring-control-center-retraining-hub/14-01-PLAN.md]
 
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
