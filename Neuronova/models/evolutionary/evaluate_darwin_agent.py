@@ -170,9 +170,9 @@ def enrich_metrics(metrics):
     if "actions" in metrics:
         actions_np = np.array(metrics["actions"], dtype=int)
         metrics["action_counts"] = {
-            "sell": int(np.sum(actions_np == 0)),
-            "hold": int(np.sum(actions_np == 1)),
-            "buy": int(np.sum(actions_np == 2)),
+            "hold": int(np.sum(actions_np == 0)),
+            "execute": int(np.sum(actions_np == 1)),
+            "close": int(np.sum(actions_np == 2)),
         }
 
     return metrics

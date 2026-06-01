@@ -15,8 +15,10 @@ from collections import deque
 from datetime import datetime
 from typing import Optional
 
+# ── Config ──────────────────────────────────────────────────────────────────────
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PYTHON = sys.executable
+VENV_PYTHON = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
+PYTHON = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
 
 RUNNER_SCRIPT = os.path.join(PROJECT_ROOT, "Neuronova", "execution", "bybit_paper_runner.py")
 BACKTEST_SCRIPT = os.path.join(PROJECT_ROOT, "Neuronova", "backtest", "backtest_king.py")
@@ -81,6 +83,8 @@ class ProcessManager:
         self.trainer_script: str = ""
         self.trainer_start_time: Optional[float] = None
         self.trainer_progress: float = 0.0
+        self.trainer_macro_progress: dict = {}
+        self.trainer_macro_current_symbol: Optional[str] = None
 
         self.backtester: Optional[subprocess.Popen] = None
         self.backtester_model: str = ""
@@ -118,6 +122,25 @@ class ProcessManager:
                         prog = _parse_progress(line)
                         if prog is not None:
                             self.trainer_progress = prog
+                            
+                        # Parse macro-level orchestration
+                        m_start = re.search(r"MASTER PIPELINE STARTING FOR (\w+)", line)
+                        if m_start:
+                            self.trainer_macro_current_symbol = m_start.group(1)
+                            if self.trainer_macro_current_symbol not in self.trainer_macro_progress:
+                                self.trainer_macro_progress[self.trainer_macro_current_symbol] = {}
+                                
+                        if getattr(self, "trainer_macro_current_symbol", None):
+                            sym = self.trainer_macro_current_symbol
+                            m_done = re.search(r"✅\s+(.+?)\s+completed", line)
+                            if m_done:
+                                self.trainer_macro_progress[sym][m_done.group(1).strip()] = "✅"
+                            m_fail = re.search(r"❌\s+(.+?)\s+(FAILED|ERROR)", line)
+                            if m_fail:
+                                self.trainer_macro_progress[sym][m_fail.group(1).strip()] = "❌"
+                            m_skip = re.search(r"⚠️\s+Skipping\s+(.+?)\s+—", line)
+                            if m_skip:
+                                self.trainer_macro_progress[sym][m_skip.group(1).strip()] = "⏩"
         except Exception:
             pass
 
@@ -135,7 +158,7 @@ class ProcessManager:
 
         try:
             proc = subprocess.Popen(
-                [PYTHON, RUNNER_SCRIPT, "--symbol", symbol],
+                [PYTHON, "-u", RUNNER_SCRIPT, "--symbol", symbol],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 cwd=PROJECT_ROOT,
@@ -178,6 +201,21 @@ class ProcessManager:
                 proc.wait()
             with self._lock:
                 self.runners.pop(symbol, None)
+            
+            # Write STOPPED status to telemetry so dashboard unfreezes
+            try:
+                import json
+                telemetry_path = os.path.join(PROJECT_ROOT, "Neuronova", "data", "live_temp", symbol, "runner_telemetry.json")
+                if os.path.exists(telemetry_path):
+                    with open(telemetry_path, "r") as f:
+                        data = json.load(f)
+                    data["status"] = "STOPPED"
+                    data["last_update_utc"] = datetime.utcnow().isoformat() + "Z"
+                    with open(telemetry_path, "w") as f:
+                        json.dump(data, f)
+            except Exception as e:
+                print(f"Error updating telemetry on stop: {e}")
+
             return {"success": True, "message": f"{symbol} runner stopped (was PID {pid})"}
         except Exception as e:
             return {"success": False, "message": f"Failed to stop {symbol} runner: {e}"}
@@ -186,14 +224,42 @@ class ProcessManager:
         """Returns: LIVE / STOPPED / CIRCUIT_BREAK"""
         with self._lock:
             proc = self.runners.get(symbol)
-            if proc is None or proc.poll() is not None:
-                return "STOPPED"
-            # Check last 50 log lines for circuit breaker
-            logs = list(self.log_buffers.get(symbol, []))[-50:]
-            for line in reversed(logs):
-                if "Circuit breaker" in line or "circuit breaker" in line:
-                    return "CIRCUIT_BREAK"
-            return "LIVE"
+            if proc is not None and proc.poll() is None:
+                # Check last 50 log lines for circuit breaker
+                logs = list(self.log_buffers.get(symbol, []))[-50:]
+                for line in reversed(logs):
+                    if "Circuit breaker" in line or "circuit breaker" in line:
+                        return "CIRCUIT_BREAK"
+                return "LIVE"
+            
+            # If no local process, check if a remote runner is active via telemetry file
+            telemetry_path = os.path.join(PROJECT_ROOT, "Neuronova", "data", "live_temp", symbol, "runner_telemetry.json")
+            if os.path.exists(telemetry_path):
+                try:
+                    import json
+                    with open(telemetry_path, "r") as f:
+                        data = json.load(f)
+                    
+                    status = data.get("status")
+                    last_update_str = data.get("last_update_utc")
+                    
+                    if status in ("WAITING", "INFERENCE", "STARTING", "LIVE") and last_update_str:
+                        # Check if the telemetry was updated recently (e.g. within 20 minutes)
+                        last_update_str = last_update_str.replace("Z", "")
+                        last_update = datetime.fromisoformat(last_update_str)
+                        delta = datetime.utcnow() - last_update
+                        if abs(delta.total_seconds()) < 1200:  # 20 minutes
+                            return "LIVE"
+                    elif status == "CIRCUIT_BREAK" and last_update_str:
+                        last_update_str = last_update_str.replace("Z", "")
+                        last_update = datetime.fromisoformat(last_update_str)
+                        delta = datetime.utcnow() - last_update
+                        if abs(delta.total_seconds()) < 1200:
+                            return "CIRCUIT_BREAK"
+                except Exception as e:
+                    print(f"Error reading telemetry status for {symbol}: {e}")
+
+            return "STOPPED"
 
     def get_all_runner_statuses(self) -> dict:
         return {
@@ -216,7 +282,7 @@ class ProcessManager:
         if not os.path.exists(script_path):
             return {"success": False, "message": f"Script not found: {script_path}"}
 
-        cmd = [PYTHON, script_path] + (extra_args or [])
+        cmd = [PYTHON, "-u", script_path] + (extra_args or [])
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -231,6 +297,8 @@ class ProcessManager:
                 self.trainer_script = os.path.basename(script_path)
                 self.trainer_start_time = time.time()
                 self.trainer_progress = 0.0
+                self.trainer_macro_progress = {}
+                self.trainer_macro_current_symbol = None
                 # Clear training log buffer
                 self.log_buffers["Training"].clear()
                 self.log_indices["Training"] = 0
@@ -271,6 +339,7 @@ class ProcessManager:
                 self.trainer_script = ""
                 self.trainer_start_time = None
                 self.trainer_progress = 0.0
+                # Don't clear macro_progress here so user can see final status
             return {"success": True, "message": f"Training stopped (was PID {pid})"}
         except Exception as e:
             return {"success": False, "message": f"Failed to stop training: {e}"}
@@ -278,14 +347,16 @@ class ProcessManager:
     def get_training_status(self) -> dict:
         """Return current training state dict."""
         with self._lock:
+            macro = getattr(self, "trainer_macro_progress", {})
             if self.trainer is None or self.trainer.poll() is not None:
-                return {"running": False, "script": "", "progress_pct": 0, "elapsed_s": 0}
+                return {"running": False, "script": "", "progress_pct": 0, "elapsed_s": 0, "macro_progress": macro}
             elapsed = time.time() - (self.trainer_start_time or time.time())
             return {
                 "running": True,
                 "script": self.trainer_script,
                 "progress_pct": round(self.trainer_progress * 100, 1),
                 "elapsed_s": round(elapsed, 1),
+                "macro_progress": macro
             }
 
     # ── Backtest management ─────────────────────────────────────────────────────
@@ -302,7 +373,7 @@ class ProcessManager:
             script_path = BACKTEST_SCRIPT
 
         cmd = [
-            PYTHON, script_path,
+            PYTHON, "-u", script_path,
             "--model", model,
             "--symbols", symbol,
             "--interval", interval,

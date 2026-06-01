@@ -134,6 +134,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
         device=config.get("device", "cpu"),
         obs_len=32,
         reward_shaping=True,
+        bypass_ppo=False,
         # Add other necessary params as needed
     )
 

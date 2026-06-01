@@ -27,20 +27,20 @@ encoder:
   use_ssl_encoder: true
 env:
   fee: 0.001
-  hold_penalty: -0.001927
+  hold_penalty: -0.000834
   initial_balance: 1000.0
   observation_dim: 22
-  sl_pct: 0.0052
+  sl_pct: 0.0031
   slippage: 0.001
-  tp_pct: 0.0085
+  tp_pct: 0.0084
   use_ssl_encoder: true
-epochs: 12
+epochs: 10
 eval:
   episodes: 10
   max_steps: 5000
-gamma: 0.982
-hidden_size: 256
-lr: 0.000171
+gamma: 0.965
+hidden_size: 128
+lr: 0.000289
 path: Neuronova/models_trained/dreamer_000010
 paths:
   eval: Neuronova/models_trained/dreamer_000010/eval_results.csv
@@ -60,8 +60,8 @@ paths:
   real_data: Neuronova/data
 ppo:
   batch_size: 96
-  epochs: 12
-  lr: 0.000233
+  epochs: 10
+  lr: 0.000195
   policy_path: Neuronova/Neuronova/models_trained/dreamer_000010/ppo_policy.pth
   symbols:
   - BTCUSDT
@@ -70,10 +70,10 @@ ppo:
   value_path: Neuronova/Neuronova/models_trained/dreamer_000010/ppo_value.pth
 regime_weighting: true
 reward_shaper:
-  alpha: 1.07
-  beta: 0.042
-  entropy_type: abs
-  gamma: 0.75
+  alpha: 1.02
+  beta: 0.041
+  entropy_type: squared
+  gamma: 0.62
   introspect: false
   use_custom_metric: true
   use_entropy_bonus: true

@@ -127,10 +127,16 @@ function CandleCountdown({ nextCloseUtc, status, fetchState }) {
   return (
     <div className="premium-countdown-container">
       <div className="countdown-main-row">
-        <span className="countdown-digits font-mono">{timeState.formatted}</span>
+        {status === 'INFERENCE' || timeState.secondsLeft === 0 ? (
+          <span className="countdown-digits font-mono text-warning animate-pulse">⚙️⚙️:⚙️⚙️</span>
+        ) : (
+          <span className="countdown-digits font-mono">{timeState.formatted}</span>
+        )}
         <div className="countdown-details-col">
           <span className="countdown-status-text font-mono text-cyan">
-            Waiting {timeState.secondsLeft}s for 15m candle close
+            {status === 'INFERENCE' || timeState.secondsLeft === 0 
+              ? 'Executing Meta-King Inference...' 
+              : `Waiting ${timeState.secondsLeft}s for 15m candle close`}
           </span>
           <span className="countdown-utc-time text-muted font-mono">
             Current: {timeState.currentUtc} UTC | Target: {targetTimeStr} UTC
@@ -138,7 +144,7 @@ function CandleCountdown({ nextCloseUtc, status, fetchState }) {
         </div>
       </div>
       <div className="candle-progress-track" title={`Candle Progress: ${timeState.progressPct.toFixed(0)}%`}>
-        <div className="candle-progress-fill" style={{ width: `${timeState.progressPct}%` }}></div>
+        <div className={`candle-progress-fill ${status === 'INFERENCE' || timeState.secondsLeft === 0 ? 'bg-warning animate-pulse' : ''}`} style={{ width: `${timeState.progressPct}%` }}></div>
       </div>
     </div>
   );
@@ -213,6 +219,21 @@ function ConsensusTelemetry({ telemetry, status, isLive, fetchState }) {
               </strong>
             </div>
           </div>
+          
+          {last_inference.rejection_reason && (
+            <div style={{
+              marginTop: '12px',
+              padding: '8px 12px',
+              backgroundColor: 'rgba(255, 60, 100, 0.1)',
+              border: '1px solid rgba(255, 60, 100, 0.3)',
+              borderRadius: '6px'
+            }}>
+              <span className="text-danger text-xs" style={{ fontWeight: '600' }}>⚠️ SIGNAL REJECTED:</span>
+              <div className="text-muted text-xs font-mono" style={{ marginTop: '4px' }}>
+                {last_inference.rejection_reason}
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <div className="no-inference-data text-muted text-xs">
@@ -1014,8 +1035,8 @@ export default function App() {
                     {/* Progress slider bar towards TP / SL */}
                     <div className="tpsl-bar-container">
                       <div className="tpsl-labels">
-                        <span className="text-danger">SL (${parseFloat(pos.entry_price * (1 - Math.abs(pos.sl_set))).toFixed(2)})</span>
-                        <span className="text-success">TP (${parseFloat(pos.entry_price * (1 + Math.abs(pos.tp_set))).toFixed(2)})</span>
+                        <span className="text-danger">SL (${parseFloat(pos.entry_price * (1 - Math.abs(pos.sl_set) * pos.direction)).toFixed(2)})</span>
+                        <span className="text-success">TP (${parseFloat(pos.entry_price * (1 + Math.abs(pos.tp_set) * pos.direction)).toFixed(2)})</span>
                       </div>
                       
                       <div className="tpsl-track">
@@ -1030,14 +1051,17 @@ export default function App() {
                            // Percentage position from SL to TP
                            let range = tp - sl;
                            let pct = 50;
+                           let entry_pct = 50;
                            if (range !== 0) {
                              pct = ((cur - sl) / range) * 100;
                              pct = Math.max(0, Math.min(100, pct));
+                             entry_pct = ((entry - sl) / range) * 100;
+                             entry_pct = Math.max(0, Math.min(100, entry_pct));
                            }
                            return (
                              <>
                                <div className="tpsl-fill" style={{ width: `${pct}%` }}></div>
-                               <div className="tpsl-node-entry" style={{ left: '50%' }}></div>
+                               <div className="tpsl-node-entry" style={{ left: `${entry_pct}%` }}></div>
                                <div className="tpsl-node-current" style={{ left: `${pct}%` }}></div>
                              </>
                            );
@@ -1184,6 +1208,7 @@ export default function App() {
             </div>
             
             <div className="panel-body">
+              <div className="train-controls-left">
               {trainingStatus.running ? (
                 <div className="training-active-panel">
                   <div className="training-loader">
@@ -1255,6 +1280,24 @@ export default function App() {
                     <RefreshCw className={actionLoading['train'] ? 'animate-spin' : ''} size={14} />
                     <span>Start Retraining</span>
                   </button>
+                </div>
+              )}
+              </div>
+
+              {trainingStatus.macro_progress && Object.keys(trainingStatus.macro_progress).length > 0 && (
+                <div className="train-controls-right">
+                  <h3 style={{ marginBottom: '12px', fontSize: '1.05em', color: 'var(--text)' }}>Orchestrator Status</h3>
+                  {Object.entries(trainingStatus.macro_progress).map(([sym, models]) => (
+                    <div key={sym} className="macro-symbol-block">
+                      <div className="macro-symbol-header">{sym}</div>
+                      {Object.entries(models).map(([model, status]) => (
+                        <div key={model} className="macro-model-item">
+                          <span>{model}</span>
+                          <span className="status-icon">{status}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>

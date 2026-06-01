@@ -1306,3 +1306,7 @@ Neuronova/
 ---
 
 *Last updated: 2026-05-18 | Blueprint Version: 2.1 | Architecture: Alpha-Prime (Living Organism Edition)*
+ssh -i ~/Downloads/neuronova-key.pem neuronova@104.211.114.15
+cd ~/Veryonyx
+source .venv/bin/activate
+python Neuronova/execution/bybit_paper_runner.py

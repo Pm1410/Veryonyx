@@ -24,6 +24,7 @@ import yaml
 import numpy as np
 import pandas as pd
 import ccxt
+from collections import deque
 from datetime import datetime, timedelta
 
 class NumpyEncoder(json.JSONEncoder):
@@ -154,6 +155,7 @@ def init_bybit_demo() -> tuple[ccxt.Exchange, ccxt.Exchange]:
     # 1. Public Exchange (for candles)
     public_exchange = ccxt.bybit({
         "enableRateLimit": True,
+        "timeout": 30000,
         "options": {"defaultType": "linear"},
     })
 
@@ -162,6 +164,7 @@ def init_bybit_demo() -> tuple[ccxt.Exchange, ccxt.Exchange]:
         "apiKey": creds.get("api_key", ""),
         "secret": creds.get("api_secret", ""),
         "enableRateLimit": True,
+        "timeout": 30000,
         "options": {
             "defaultType": "linear",
         },
@@ -235,14 +238,13 @@ def verify_demo_mode(exchange: ccxt.Exchange) -> None:
 # ── Signal Loop ────────────────────────────────────────────────────────────────
 
 def wait_for_candle_close(
-    exchange: ccxt.Exchange, symbol: str, interval: str = "15m"
+    exchange: ccxt.Exchange, symbol: str, interval: str = "15m",
+    intra_candle_callback=None
 ) -> tuple[list, list]:
     """
     Sleep until the current 15m candle closes, then return (prev_candle, current_candle).
     Adds 10-second buffer for exchange to finalize the candle data.
-
-    Returns:
-        (prev_candle, current_candle) — each is [timestamp, open, high, low, close, volume]
+    Now actively polls every 10s to evaluate mid-candle risk management!
     """
     now = datetime.utcnow()
     seconds_in_candle = 15 * 60
@@ -255,7 +257,24 @@ def wait_for_candle_close(
 
     print(f"⏳ Waiting {sleep_time:.0f}s for 15m candle close "
           f"(current: {now.strftime('%H:%M:%S')} UTC)...")
-    time.sleep(sleep_time)
+          
+    start_wait = time.perf_counter()
+    while True:
+        elapsed = time.perf_counter() - start_wait
+        remaining = sleep_time - elapsed
+        if remaining <= 0:
+            break
+            
+        if intra_candle_callback:
+            try:
+                intra_candle_callback()
+            except Exception as e:
+                print(f"⚠️ Intra-candle exit check failed: {e}")
+                
+        # Heartbeat telemetry update
+        update_runner_telemetry(symbol, "WAITING", target_time, capital=None)
+        
+        time.sleep(min(10.0, remaining))
 
     # Fetch 3 candles: index 0 = still forming, index 1 = prev closed, index 2 = current closed
     max_retries = 3
@@ -354,7 +373,7 @@ def _round_price(price: float) -> str:
     return f"{price:.3f}"
 
 def place_demo_order(
-    exchange: ccxt.Exchange, symbol: str, direction: int, size: float, price: float
+    exchange: ccxt.Exchange, symbol: str, direction: int, size: float, price: float, tp_price: float = None, sl_price: float = None
 ) -> dict:
     """
     Place a demo Limit order (Maker) using raw Bybit v5 API.
@@ -364,7 +383,7 @@ def place_demo_order(
     # Convert ccxt symbol (e.g. BTC/USDT:USDT) back to Bybit symbol (BTCUSDT) if needed
     bybit_symbol = symbol.replace("/", "").replace(":USDT", "")
     try:
-        order = exchange.private_post_v5_order_create({
+        payload = {
             "category": "linear",
             "symbol": bybit_symbol,
             "side": side,
@@ -372,12 +391,20 @@ def place_demo_order(
             "qty": _round_qty(size, price),
             "price": _round_price(price),
             "timeInForce": "GTC"
-        })
+        }
+        if tp_price is not None:
+            payload["takeProfit"] = _round_price(tp_price)
+        if sl_price is not None:
+            payload["stopLoss"] = _round_price(sl_price)
+
+        order = exchange.private_post_v5_order_create(payload)
         if str(order.get("retCode")) != "0":
             print(f"❌ Order API error: {order.get('retMsg')}")
             return {}
 
-        print(f"📋 Limit Order placed (Maker): {side.upper()} {round(size, 6)} {bybit_symbol} @ ${price:.2f}")
+        tp_str = f" | TP: ${payload['takeProfit']}" if tp_price else ""
+        sl_str = f" | SL: ${payload['stopLoss']}" if sl_price else ""
+        print(f"📋 Limit Order placed (Maker): {side.upper()} {round(size, 6)} {bybit_symbol} @ ${price:.2f}{tp_str}{sl_str}")
         return {"id": order.get("result", {}).get("orderId"), "status": "closed"}
     except Exception as e:
         print(f"❌ Order placement failed: {e}")
@@ -397,20 +424,19 @@ def close_position(
 
     pnl_pct = (price - entry_price) / entry_price * direction - FEE * 2
 
-    # Place the closing Limit order (Maker) (demo mode)
+    # Place the closing Market order (demo mode)
     try:
         size = position.get("size", 0.001)
         bybit_symbol = symbol.replace("/", "").replace(":USDT", "")
-        exchange.private_post_v5_order_create({
+        payload = {
             "category": "linear",
             "symbol": bybit_symbol,
             "side": "Sell" if close_side == "sell" else "Buy",
-            "orderType": "Limit",
+            "orderType": "Market",
             "qty": _round_qty(size, price),
-            "price": _round_price(price),
-            "timeInForce": "GTC",
             "reduceOnly": True
-        })
+        }
+        exchange.private_post_v5_order_create(payload)
     except Exception as e:
         print(f"⚠️  Close order error (PnL recorded anyway): {e}")
 
@@ -418,6 +444,54 @@ def close_position(
 
 
 # ── Main Loop ──────────────────────────────────────────────────────────────────
+
+class RegimeHysteresis:
+    def __init__(self, min_candles=3):
+        self.min_candles = min_candles
+        self.confirmed_regime = 1      # last stable regime
+        self.candidate_regime = None
+        self.candidate_count = 0
+    
+    def update(self, raw_regime):
+        if raw_regime == self.confirmed_regime:
+            self.candidate_regime = None
+            self.candidate_count = 0
+            return self.confirmed_regime
+        
+        if raw_regime == self.candidate_regime:
+            self.candidate_count += 1
+        else:
+            self.candidate_regime = raw_regime
+            self.candidate_count = 1
+        
+        if self.candidate_count >= self.min_candles:
+            old = self.confirmed_regime
+            self.confirmed_regime = self.candidate_regime
+            self.candidate_regime = None
+            self.candidate_count = 0
+            print(f"✅ Regime confirmed: {old} → {self.confirmed_regime} (after {self.min_candles} candles)")
+        
+        return self.confirmed_regime
+
+class LatencyTracker:
+    def __init__(self, warn_ms=1500):
+        self.warn_ms = warn_ms
+        self.history = deque(maxlen=100)
+    
+    def measure(self, candle_close_ts_ms):
+        order_sent_ms = int(time.time() * 1000)
+        latency_ms = order_sent_ms - candle_close_ts_ms
+        self.history.append(latency_ms)
+        
+        status = "✅" if latency_ms < self.warn_ms else "🚨"
+        avg_lat = np.mean(self.history) if self.history else 0
+        p95_lat = np.percentile(self.history, 95) if len(self.history) >= 20 else 0
+        print(f"{status} Latency: {latency_ms}ms (avg: {avg_lat:.0f}ms, p95: {p95_lat:.0f}ms)")
+        
+        if latency_ms > self.warn_ms:
+            print(f"⚠️ Latency exceeded {self.warn_ms}ms threshold!")
+        
+        return latency_ms
 
 def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     """
@@ -435,6 +509,9 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     
     # Load all models into RAM
     council = SpecialistCouncil(symbol, interval)
+
+    hysteresis = RegimeHysteresis(min_candles=3)
+    latency_tracker = LatencyTracker(warn_ms=1500)
 
     # ── Load compounding equity ────────────────────────────────────
     # Capital compounds after every trade — grows with profits, shrinks with losses
@@ -471,7 +548,6 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     trailing_exit = None
     if os.path.exists(state_file):
         try:
-            import json
             with open(state_file, "r") as f:
                 saved_state = json.load(f)
             position = saved_state.get("position")
@@ -492,6 +568,102 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
     # Initialize telemetry file
     update_runner_telemetry(symbol, "STARTING", datetime.utcnow(), capital=capital)
 
+    features = {}
+    peak_capital = capital
+
+    def check_intra_candle_exits():
+        nonlocal position, trailing_exit, capital, peak_capital
+        if position is not None and trailing_exit is not None:
+            # Fetch live price for intra-candle checks
+            ticker = public_exchange.fetch_ticker(symbol)
+            live_price = float(ticker['last'])
+            
+            # ── Strategy 2: Partial Profit Lock (Intra-candle) ──
+            if not position.get("partial_taken", False):
+                tp_set = position.get("tp_set", 0.0)
+                current_pnl = (live_price - position["entry_price"]) / position["entry_price"] * position["direction"]
+                if tp_set > 0 and current_pnl >= tp_set * 0.50:
+                    half_size = position["size"] * 0.5
+                    try:
+                        close_dir = -1 if position["direction"] == 1 else 1
+                        place_demo_order(private_exchange, symbol, close_dir, half_size, live_price)
+                    except Exception as e:
+                        print(f"⚠️ Partial close order failed: {e}")
+
+                    partial_pnl = current_pnl - FEE * 2
+                    partial_record = {**position, "exit_price": live_price, "pnl_pct": partial_pnl,
+                                      "exit_reason": "partial_lock_50pct", "hours_held": position.get("hours_in_trade", 0)}
+                    log_trade(partial_record, symbol)
+
+                    position["partial_taken"] = True
+                    position["size"]          = half_size
+                    position["sl_set"]        = FEE * 2
+                    trailing_exit.sl          = FEE * 2
+
+                    dir_str = "LONG" if position["direction"] == 1 else "SHORT"
+                    print(f"🔒 Partial lock | {symbol} {dir_str} | Banked 50% at {partial_pnl:.3%} | SL → breakeven")
+
+            # ── Main Exit Check (Intra-candle) ──
+            features_for_exit = features.copy()
+            features_for_exit["entry_regime"] = position.get("regime", 1)
+
+            exit_signal, reason = trailing_exit.check_exit(
+                position, features_for_exit, live_price
+            )
+
+            if exit_signal in ("CLOSE", "REDUCE_50%"):
+                pnl_pct = close_position(private_exchange, symbol, position, live_price)
+                circuit_breaker.record_trade(pnl_pct)
+
+                trade_record = {
+                    **position,
+                    "exit_price": live_price,
+                    "pnl_pct": pnl_pct,
+                    "exit_reason": f"INTRA_{reason}",
+                    "hours_held": position.get("hours_in_trade", 0),
+                }
+                log_trade(trade_record, symbol)
+
+                status = circuit_breaker.status()
+                print(
+                    f"{'✅' if pnl_pct > 0 else '❌'} Trade closed (INTRA-CANDLE) | "
+                    f"reason={reason} | PnL={pnl_pct:.3%} | "
+                    f"week_pnl={status['weekly_pnl']:.2%}"
+                )
+
+                position = None
+                trailing_exit = None
+
+                # Compound equity update
+                trade_size = float(trade_record.get("size", 0.0))
+                trade_entry = float(trade_record.get("entry_price", live_price))
+                position_value = trade_size * trade_entry
+                pnl_usd = pnl_pct * position_value
+                capital = max(capital + pnl_usd, INITIAL_CAPITAL * 0.10)
+                peak_capital = max(capital, peak_capital)
+                
+                # Save equity to disk
+                try:
+                    os.makedirs(os.path.dirname(equity_file), exist_ok=True)
+                    with open(equity_file, "w") as f:
+                        json.dump({
+                            "symbol": symbol,
+                            "capital": round(capital, 6),
+                            "peak_capital": round(peak_capital, 6),
+                            "last_trade_pnl_pct": round(pnl_pct, 6),
+                            "last_trade_pnl_usd": round(pnl_usd, 4),
+                            "total_return_pct": round((capital - INITIAL_CAPITAL) / INITIAL_CAPITAL, 6),
+                            "updated_at": datetime.utcnow().isoformat() + "Z",
+                        }, f, indent=4, cls=NumpyEncoder)
+                except Exception as e:
+                    print(f"⚠️ Failed to save equity: {e}")
+                
+                # Clear active position state
+                try:
+                    with open(state_file, "w") as f:
+                        json.dump({}, f)
+                except: pass
+
     while True:
         try:
             # ── Weekly reset (Monday 00:00 UTC) ───────────────────
@@ -509,7 +681,8 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
 
             # ── Wait for next closed candle ────────────────────────
             prev_candle, current_candle = wait_for_candle_close(
-                public_exchange, symbol, interval
+                public_exchange, symbol, interval,
+                intra_candle_callback=check_intra_candle_exits
             )
             t_loop_start = time.perf_counter()
             price = float(current_candle[4])   # close price of just-closed candle
@@ -547,7 +720,8 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 print(f"⚠️  Feature extraction error: {e} — skipping candle")
                 continue
 
-            regime          = int(features.get("latent_regime", 1))
+            raw_regime = int(features.get("latent_regime", 1))
+            regime = hysteresis.update(raw_regime)
             transition_prob = float(features.get("regime_transition_prob", 0.0))
             atr             = float(features.get("atr_14_15m", price * 0.01))
 
@@ -621,7 +795,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                         except Exception as e:
                             print(f"⚠️ Partial close order failed: {e}")
 
-                        partial_pnl = current_pnl - FEE_PER_SIDE * 2
+                        partial_pnl = current_pnl - FEE * 2
                         partial_record = {**position, "exit_price": price, "pnl_pct": partial_pnl,
                                           "exit_reason": "partial_lock_50pct", "hours_held": position.get("hours_in_trade", 0)}
                         log_trade(partial_record, symbol)
@@ -629,8 +803,8 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                         # Update position: mark partial taken, shrink size, move SL to breakeven
                         position["partial_taken"] = True
                         position["size"]          = half_size
-                        position["sl_set"]        = FEE_PER_SIDE * 2  # breakeven SL — only lose fees at worst
-                        trailing_exit.sl          = FEE_PER_SIDE * 2
+                        position["sl_set"]        = FEE * 2  # breakeven SL — only lose fees at worst
+                        trailing_exit.sl          = FEE * 2
 
                         dir_str = "LONG" if position["direction"] == 1 else "SHORT"
                         print(f"🔒 Partial lock | {symbol} {dir_str} | Banked 50% at {partial_pnl:.3%} | SL → breakeven")
@@ -705,7 +879,12 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                             print(f"⚠️ Failed to delete state file: {e}")
 
             # ── Entry check ────────────────────────────────────────
-            if position is None and circuit_breaker.should_trade():
+            rejection_reason = None
+            if position is not None:
+                rejection_reason = "Already in position"
+            elif not circuit_breaker.should_trade():
+                rejection_reason = "Circuit Breaker active"
+            else:
                 # Symbol-specific overrides
                 if symbol == "SOLUSDT":
                     thresholds = {0: 0.72, 1: 0.72, 2: 0.72}
@@ -730,14 +909,25 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 ema_4h   = float(features.get("ema_50_4h", price))
                 trend_aligned_4h = (direction_signal == 1 and close_4h > ema_4h) or (direction_signal == -1 and close_4h < ema_4h)
 
-                if confidence >= threshold:
+                if confidence < threshold:
+                    rejection_reason = f"Low confidence ({confidence:.2f} < {threshold:.2f})"
+                    print(f"⏳ Low confidence block: {symbol} conf={confidence:.2f} < thresh={threshold:.2f}")
+                else:
                     if not trend_aligned:
                         print(f"⏳ Trend filter block: {symbol} 15m signal is {'LONG' if direction_signal == 1 else 'SHORT'} but 1h trend is not aligned (close_1h={close_1h:.2f}, ema_50_1h={ema_1h:.2f})")
+                        rejection_reason = "1h Trend not aligned"
                     else:
                         direction = direction_signal
                         tp_pct, sl_pct, rr = compute_tpsl(features, direction=direction, price=price, symbol=symbol, interval=interval)
 
-                        if tp_pct is not None and rr is not None and rr >= min_rr:
+                        if tp_pct is None or rr is None or rr < min_rr:
+                            if rr is not None:
+                                print(f"⏳ R:R Gate block: {symbol} Computed R:R {rr:.2f} < {min_rr}")
+                                rejection_reason = f"Poor R:R ({rr:.2f} < {min_rr})"
+                            else:
+                                print(f"⏳ ATR Gate block: {symbol} ATR volatility too low")
+                                rejection_reason = "ATR volatility too low"
+                        else:
                             # ── Strategy 1: Dynamic TP Extension ─────────────────
                             # When all 3 timeframes align (15m + 1h + 4h), extend TP by 1.4×
                             # SL is unchanged — zero additional downside risk
@@ -751,7 +941,11 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                                 expected_pnl = get_expected_pnl(regime, confidence, expected_pnl_table)
 
                             size = kelly_position_size(confidence, rr, capital, max_kelly)
-                            order = place_demo_order(private_exchange, symbol, direction, size / price, price)
+                            
+                            tp_price = price * (1 + tp_pct) if direction == 1 else price * (1 - tp_pct)
+                            sl_price = price * (1 - sl_pct) if direction == 1 else price * (1 + sl_pct)
+                            
+                            order = place_demo_order(private_exchange, symbol, direction, size / price, price, tp_price=tp_price, sl_price=sl_price)
                             entry_price = float(
                                 order.get("average") or order.get("price") or price
                             )
@@ -782,15 +976,6 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                                 f"🎯 Entry{stack_tag} | {dir_str} | conf={confidence:.3f} | "
                                 f"regime={regime} | tp={tp_pct:.3%} | sl={sl_pct:.3%} | rr={rr:.2f}"
                             )
-                        else:
-                            print(
-                                f"⏭  Signal {confidence:.3f} conf but R:R {rr} < 2.0 — skipping"
-                            )
-                else:
-                    print(
-                        f"⏭  Confidence {confidence:.3f} < threshold {threshold:.3f} "
-                        f"(regime={regime}) — waiting"
-                    )
 
             # ── Update hours in trade & Print Status ───────────────
             if position is not None:
@@ -813,7 +998,6 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
 
                 # --- Persist state to disk ---
                 try:
-                    import json
                     with open(state_file, "w") as f:
                         json.dump({
                             "position": position,
@@ -821,6 +1005,13 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                         }, f, indent=4, cls=NumpyEncoder)
                 except Exception as e:
                     print(f"⚠️ Failed to save state to disk: {e}")
+
+            if rejection_reason:
+                last_inference["rejection_reason"] = rejection_reason
+                # Update telemetry again so the frontend receives the rejection reason
+                update_runner_telemetry(symbol, "WAITING", None, last_inference, capital=capital)
+
+            latency_tracker.measure(current_candle[0] + 15 * 60 * 1000)
 
         except KeyboardInterrupt:
             print("\n\n🛑 Paper trading stopped by user.")

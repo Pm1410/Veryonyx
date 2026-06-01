@@ -1,6 +1,5 @@
 agent_id: dreamer_000001
 agent_path: Neuronova/models_trained/dreamer_000001
-agent_type: dreamer
 data:
   symbol_timeframes:
     BTCUSDT:
@@ -11,11 +10,15 @@ data:
     - 15m
 device: cuda
 encoder:
-  input_dim: 232
+  batch_size: 1024
+  epochs: 40
+  input_dim: 250
+  lr: 0.0003
   model_dim: 64
   nhead: 4
   num_layers: 2
-  output_dim: 22
+  output_dim: 64
+  path: models/trained/ssl
   paths:
     BTCUSDT:
       15m: Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth
@@ -26,25 +29,43 @@ encoder:
   sequence_len: 30
   use_ssl_encoder: true
 env:
-  fee: 0.001
-  hold_penalty: -0.000602
-  initial_balance: 1000.0
-  observation_dim: 22
-  sl_pct: 0.005
-  slippage: 0.001
-  tp_pct: 0.0081
+  action_space: 3
+  observation_dim: 64
+  raw_input_dim: 250
   use_ssl_encoder: true
-epochs: 12
+epochs: 25
 eval:
-  episodes: 10
   max_steps: 5000
-gamma: 0.977
-hidden_size: 256
-lr: 0.000185
+gamma: 0.965
+hardware:
+  gpu_memory_gb: 8
+  gpu_model: NVIDIA RTX 4060
+  max_batch_size: 512
+  num_workers: 4
+  use_amp: true
+imagination:
+  enabled: true
+  horizon: 10
+  latent_dim: 32
+  output_path: data/imagined
+  rollouts_per_symbol: 1000
+  symbols:
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
+  use_ssl_encoder: true
+  use_world_model: true
+joint:
+  batch_size: 512
+  epochs: 50
+  lr: 0.0003
+lr: 0.00025
 path: Neuronova/models_trained/dreamer_000001
 paths:
+  agent_output_dir: models_trained
+  encoder_dir: models/trained/ssl
   eval: Neuronova/models_trained/dreamer_000001/eval_results.csv
-  imagined_data: Neuronova/data
+  imagined_data: data/imagined
   imagined_data_per_symbol:
     BTCUSDT:
       15m: Neuronova/data/BTCUSDT/15m/imagined_latents.csv
@@ -52,30 +73,70 @@ paths:
       15m: Neuronova/data/ETHUSDT/15m/imagined_latents.csv
     SOLUSDT:
       15m: Neuronova/data/SOLUSDT/15m/imagined_latents.csv
-  logs: Neuronova/models_trained/logs
+  logs: logs/
   model: Neuronova/models_trained/dreamer_000001/dreamer_model.pth
   model_dir: Neuronova/models_trained/dreamer_000001
   ppo_policy: Neuronova/models_trained/dreamer_000001/ppo_policy.pth
+  ppo_policy_path: models_trained/optuna/ppo_policy.pth
   ppo_value: Neuronova/models_trained/dreamer_000001/ppo_value.pth
-  real_data: Neuronova/data
+  ppo_value_path: models_trained/optuna/ppo_value.pth
+  real_data: data/live_rl_input
+  world_model_dir: models_trained/world_model
 ppo:
-  batch_size: 64
-  epochs: 8
-  lr: 0.000317
-  policy_path: Neuronova/Neuronova/models_trained/dreamer_000001/ppo_policy.pth
+  batch_size: 512
+  bootstrap_real_only: false
+  clip_ratio: 0.18
+  entropy_coef: 0.006
+  epochs: 40
+  gae_lambda: 0.97
+  gamma: 0.995
+  intervals:
+  - 15m
+  lr: 0.00025
+  max_grad_norm: 0.5
+  policy_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth
   symbols:
   - BTCUSDT
   - ETHUSDT
   - SOLUSDT
-  value_path: Neuronova/Neuronova/models_trained/dreamer_000001/ppo_value.pth
-regime_weighting: true
+  use_ssl_encoder: true
+  value_coef: 0.6
+  value_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth
 reward_shaper:
-  alpha: 1.01
-  beta: 0.028
-  entropy_type: abs
-  gamma: 0.93
-  introspect: false
-  use_custom_metric: true
+  alpha: 1.0
+  beta: 0.01
+  confidence_weight: 0.35
+  gamma: 1.0
+  hold_bonus: 0.001
+  hold_penalty: -0.0003
+  hold_threshold: 0.0015
+  introspect: true
   use_entropy_bonus: true
-  use_latent_norm: true
-reward_shaping: composite
+  use_scalar_shaping: false
+reward_weights:
+  alpha: 1.0
+  beta: 0.005
+  clip_rewards: true
+  confidence_weight: 0.25
+  gamma: 1.0
+  hold_bonus: 0.001
+  hold_penalty: -0.002
+  hold_threshold: 0.003
+  min_confidence_threshold: 0.55
+  reward_clip_value: 10.0
+  reward_scale: 1.0e-05
+use_existing_reward: false
+world_model:
+  batch_size: 128
+  epochs: 40
+  hidden_dim: 128
+  latent_dim: 32
+  lr: 0.0007
+  path: models/trained/world_model
+  symbols:
+  - symbol: BTCUSDT
+    timeframe: 15m
+  - symbol: ETHUSDT
+    timeframe: 15m
+  - symbol: SOLUSDT
+    timeframe: 15m

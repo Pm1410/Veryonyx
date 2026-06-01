@@ -87,7 +87,7 @@ async def _state_broadcast_loop():
         if not active_websockets:
             continue
         try:
-            print(f"[DEBUG] Broadcasting state to {len(active_websockets)} WS clients...", flush=True)
+            # print(f"[DEBUG] Broadcasting state to {len(active_websockets)} WS clients...", flush=True)
             state = await asyncio.get_event_loop().run_in_executor(None, get_all_state)
             runner_statuses = process_manager.get_all_runner_statuses()
             training = process_manager.get_training_status()
@@ -104,7 +104,10 @@ async def _state_broadcast_loop():
             dead = set()
             for ws in list(active_websockets):
                 try:
-                    await ws.send_text(message)
+                    await asyncio.wait_for(ws.send_text(message), timeout=1.0)
+                except asyncio.TimeoutError:
+                    print(f"[DEBUG] WS send timeout, dropping zombie", flush=True)
+                    dead.add(ws)
                 except Exception as ws_err:
                     print(f"[DEBUG] WS send error: {ws_err}", flush=True)
                     dead.add(ws)
@@ -277,7 +280,7 @@ async def api_runner_status():
 
 @app.post("/api/train/all")
 async def api_train_all(symbol: Optional[str] = None):
-    extra_args = ["--symbols", symbol] if symbol else None
+    extra_args = ["--symbols", symbol] if symbol and symbol != "ALL" else None
     result = await asyncio.get_event_loop().run_in_executor(
         None, lambda: process_manager.start_training("all", extra_args)
     )
@@ -286,7 +289,7 @@ async def api_train_all(symbol: Optional[str] = None):
 
 @app.post("/api/train/meta-king")
 async def api_train_meta_king(symbol: Optional[str] = None):
-    extra_args = ["--symbols", symbol] if symbol else None
+    extra_args = ["--symbols", symbol] if symbol and symbol != "ALL" else None
     result = await asyncio.get_event_loop().run_in_executor(
         None, lambda: process_manager.start_training("meta_king", extra_args)
     )
@@ -301,7 +304,7 @@ async def api_train_specialist(name: str, symbol: Optional[str] = None):
             {"error": f"Unknown specialist: {name}. Valid: {valid_specialists}"},
             status_code=400
         )
-    if symbol:
+    if symbol and symbol != "ALL":
         extra_args = ["--symbol" if name == "darwin" else "--symbols", symbol]
     else:
         extra_args = None

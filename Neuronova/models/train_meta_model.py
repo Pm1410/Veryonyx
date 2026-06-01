@@ -56,7 +56,7 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
     return splits
 
 # === Data Loader ===
-def load_and_merge_data(symbol, interval):
+def load_and_merge_data(symbol, interval, pure_ensemble=False):
     base_dir = f"data/processed/{symbol}/{interval}/soft_preds"
     logging.info(f"Scanning {base_dir} for subordinate 'minister' predictions...")
     
@@ -185,6 +185,10 @@ def load_and_merge_data(symbol, interval):
         
     X_features = df_raw.drop(columns=[c for c in drop_cols if c in df_raw.columns], errors="ignore")
     
+    if pure_ensemble:
+        logging.info("🧹 PURE ENSEMBLE MODE: Stripping all raw features, keeping only subordinate predictions.")
+        X_features = pd.DataFrame(index=X_features.index)
+        
     # No leakage purge needed – retain all prediction columns from sub-models
     
     # Inner join on core raw data since we *must* have features and targets for training
@@ -203,7 +207,7 @@ def load_and_merge_data(symbol, interval):
     
     return X, y, df_final.index
 # === Training Logic ===
-def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
+def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, pure_ensemble=False):
     # 0. Verify subordinate OOF timestamps are newer than the features parquet
     features_parquet = f"data/{symbol}/{interval}/labeled.parquet"
     if os.path.exists(features_parquet):
@@ -216,7 +220,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4):
                 logging.warning(f"⚠️ Warning: Subordinate OOF file {f} is older than features parquet {features_parquet}!")
 
     try:
-        X, y, timestamps = load_and_merge_data(symbol, interval)
+        X, y, timestamps = load_and_merge_data(symbol, interval, pure_ensemble=pure_ensemble)
     except Exception as e:
         logging.error(f"Failed to load data: {e}")
         return
@@ -412,7 +416,8 @@ if __name__ == "__main__":
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)
+    parser.add_argument("--pure-ensemble", action="store_true", help="Drop raw features, use only submodel outputs")
     args = parser.parse_args()
 
     for sym in args.symbols:
-        train_king_meta(symbol=sym, interval=args.interval, n_trials=args.trials, n_splits=args.splits)
+        train_king_meta(symbol=sym, interval=args.interval, n_trials=args.trials, n_splits=args.splits, pure_ensemble=args.pure_ensemble)

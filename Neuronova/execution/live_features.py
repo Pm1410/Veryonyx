@@ -6,7 +6,7 @@ import pandas as pd
 import numpy as np
 import torch
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 if PROJECT_ROOT not in sys.path:
@@ -28,6 +28,13 @@ def fetch_and_save_tf(exchange, symbol, interval, limit, save_root):
                 time.sleep(5)
             else:
                 raise Exception(f"Failed to fetch {interval} after {max_retries} attempts: {e}")
+    interval_to_ms = {"15m": 15 * 60 * 1000, "1h": 60 * 60 * 1000, "4h": 4 * 60 * 60 * 1000, "1d": 24 * 60 * 60 * 1000}
+    interval_ms = interval_to_ms.get(interval, 15 * 60 * 1000)
+    now_ms = exchange.milliseconds()
+    current_interval_start_ms = now_ms - (now_ms % interval_ms)
+    
+    assert raw[-1][0] >= current_interval_start_ms, f"Fetched stale candles for {interval}! Last open: {raw[-1][0]} ({pd.to_datetime(raw[-1][0], unit='ms')}), Expected at least: {current_interval_start_ms} ({pd.to_datetime(current_interval_start_ms, unit='ms')})"
+    
     df = pd.DataFrame(raw[:-1], columns=["timestamp", "open", "high", "low", "close", "volume"])
     df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms")
     
@@ -49,7 +56,8 @@ def build_live_feature_row(exchange, symbol, council: SpecialistCouncil, interva
     Statelessly reconstructs features by fetching multi-timeframe data,
     saving to a temporary directory, and running the exact offline pipeline.
     """
-    save_root = os.path.join(PROJECT_ROOT, "Neuronova", "data", "live_temp")
+    # Isolate save_root to prevent concurrent write deadlocks across multiple runners
+    save_root = os.path.join(PROJECT_ROOT, "Neuronova", "data", "live_temp", symbol, "features_temp")
     
     # 1. Fetch multi-timeframe candles to ensure MTF features work
     # We must fetch at least 500 candles for ALL timeframes so that the 200-EMA 
@@ -242,24 +250,17 @@ def get_all_predictions_safe(council: SpecialistCouncil, df_features):
     latest_row = df_features.iloc[-1].to_dict()
     pred_results = {}
 
-    with ThreadPoolExecutor(max_workers=6) as executor:
-        future_to_name = {
-            executor.submit(
-                safe_predict, name, mtuple, df_features, FEATURE_COLS, council.device
-            ): name
-            for name, mtuple in council.models.items()
-        }
-        for future in as_completed(future_to_name):
-            name = future_to_name[future]
-            try:
-                pred, success = future.result()
-            except Exception as e:
-                print(f"⚠️  Specialist {name} thread crashed: {e}. Imputing neutral.")
-                pred = np.array([0.33, 0.34, 0.33])
-                success = False
-            if not success:
-                failed_specialists.append(name)
-            pred_results[name] = pred
+    for name, mtuple in council.models.items():
+        try:
+            pred, success = safe_predict(name, mtuple, df_features, FEATURE_COLS, council.device)
+        except Exception as e:
+            print(f"⚠️  Specialist {name} crashed: {e}. Imputing neutral.")
+            pred = np.array([0.33, 0.34, 0.33])
+            success = False
+            
+        if not success:
+            failed_specialists.append(name)
+        pred_results[name] = pred
 
     # Write all results into the latest_row dict
     for name, pred in pred_results.items():

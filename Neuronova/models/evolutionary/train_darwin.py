@@ -267,6 +267,10 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
         with NoDaemonPool(processes=min(5, len(agents_to_train))) as pool:
             pool.map(train_single_agent, [(aid, i) for i, aid in enumerate(agents_to_train)])
             
+    # Clean up CUDA VRAM before transitioning to evaluation
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+            
     # 3. Evaluate sequentially, one-by-one to avoid concurrent evaluation load
     info(f"📊 Sequential evaluation of all {MAX_POPULATION} Evolutionary candidates started...")
     trained_metrics = []

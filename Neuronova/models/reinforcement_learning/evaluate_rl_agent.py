@@ -85,7 +85,8 @@ def run_episode(args):
     if isinstance(symbols, str):
         symbols = [symbols]
 
-    df_dict = load_df_dict(symbols, [interval])
+    from models.reinforcement_learning.generate_rl_input import load_rl_input_data
+    df_dict = load_rl_input_data(symbols=symbols, timeframes=[interval])
     
     # Load imagined data
     imagined_data = {}
@@ -110,7 +111,8 @@ def run_episode(args):
         seed=SEED + ep,
         reward_shaping=reward_shaping,
         fusion_mode=True,
-        use_encoder=False
+        use_encoder=False,
+        bypass_ppo=False
     )
     
     # Calculate input dim dynamically based on loaded data
@@ -168,6 +170,9 @@ def run_episode(args):
     peaks = np.maximum.accumulate(equity_curve)
     drawdowns = (peaks - equity_curve) / peaks
     drawdown = float(np.max(drawdowns)) if len(drawdowns) > 0 else 0.0
+    
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     return {
         "episode": ep + 1,
@@ -179,6 +184,7 @@ def run_episode(args):
         "equity_curve": equity_curve,
         "price_series": prices,
         "actions": actions,
+        "rewards": rewards,
         "initial_equity": 1000,
     }
 
@@ -193,10 +199,11 @@ def evaluate_rl(symbols=SYMBOLS, intervals=INTERVALS, model_path=MODEL_PATH, epi
             tasks.append((symbols, interval, ep, model_path, reward_shaping))
             
     ctx = mp.get_context('spawn')
-    with ctx.Pool(processes=min(cpu_count(), len(tasks))) as pool:
+    max_eval_processes = min(2, len(tasks)) # Safe limit for 8GB VRAM
+    with ctx.Pool(processes=max_eval_processes) as pool:
         records = pool.map(run_episode, tasks)
         
-    all_equity_curve, all_prices, all_actions = [], [], []
+    all_equity_curve, all_prices, all_actions, all_rewards = [], [], [], []
     for rec in records:
         ps = rec.get("price_series", [])
         all_prices.extend(ps)
@@ -238,9 +245,11 @@ def evaluate_rl(symbols=SYMBOLS, intervals=INTERVALS, model_path=MODEL_PATH, epi
             all_equity_curve.extend(adjusted_curve)
             offset = all_equity_curve[-1]
         all_actions.extend(rec.get("actions", []))
+        all_rewards.extend(rec.get("rewards", []))
 
     return {
-        "rewards": df["total_reward"].tolist(),
+        "rewards": all_rewards,
+        "episode_rewards": df["total_reward"].tolist(),
         "equity_curve": all_equity_curve,
         "initial_equity": 1000,
         "prices": all_prices,

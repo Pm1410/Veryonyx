@@ -21,7 +21,7 @@ BASE_DIR = "Neuronova/models_trained"
 DATA_SUBDIR = os.path.join("Neuronova", "data")
 SSL_SUBDIR = os.path.join("Neuronova", "models", "trained", "ssl")
 LOGS_SUBDIR = os.path.join(BASE_DIR, "logs")
-REGISTRY_PATH = "models/evolutionary/model_registry.json"
+REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
 
 DEFAULT_SYMBOL_TIMEFRAMES = {
     "BTCUSDT": ["15m"],

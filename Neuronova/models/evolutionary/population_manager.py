@@ -25,6 +25,11 @@ MIN_SCORE = 0.65
 # === Registry Utilities ===
 def load_registry():
     print(f"DEBUG: cwd = {os.getcwd()}, REGISTRY_PATH = {REGISTRY_PATH}, exists = {os.path.exists(REGISTRY_PATH)}")
+    if not os.path.exists(REGISTRY_PATH):
+        os.makedirs(os.path.dirname(REGISTRY_PATH), exist_ok=True)
+        with open(REGISTRY_PATH, "w", encoding="utf-8") as f:
+            json.dump({}, f, indent=2)
+        return {}
     with open(REGISTRY_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
 
