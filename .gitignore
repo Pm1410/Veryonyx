@@ -32,6 +32,7 @@ logs/
 Neuronova/config/bybit_credentials.yaml
 Neuronova/config/.secrets.yaml
 *.credentials.yaml
+Neuronova/config/telegram_credentials.yaml
 
 .agent
 .planning
