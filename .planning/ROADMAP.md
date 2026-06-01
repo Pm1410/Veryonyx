@@ -189,6 +189,26 @@ Plans:
 Plans:
 - [x] 14-01: Full dashboard — backend (FastAPI+WebSocket+ProcessManager) + frontend (glassmorphism UI, symbol cards, KPI bar, equity curve, trade table, control panel, log panel) [.planning/phases/14-interactive-trading-dashboard-real-time-trade-monitoring-control-center-retraining-hub/14-01-PLAN.md]
 
+### Phase 15: Implement Live Trading Safeguards
+
+**Goal:** [To be planned]
+**Requirements**: TBD
+**Depends on:** Phase 14
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (run /gsd-plan-phase 15 to break down)
+
+### Phase 16: Telegram Bot for Remote Server and Inference Control
+
+**Goal:** [To be planned]
+**Requirements**: TBD
+**Depends on:** Phase 15
+**Plans:** 1/1 plans complete
+
+Plans:
+- [x] TBD (run /gsd-plan-phase 16 to break down) (completed 2026-06-01)
+
 ---
 *Last updated: 2026-05-22 after Phase 9 plans breakdown*
 
