@@ -201,6 +201,7 @@ class SpecialistCouncil:
         self.models["darwin_0"] = (None, None)
         self.models["darwin_1"] = (None, None)
         self.models["darwin_2"] = (None, None)
+        self.models["rl_agent"] = (None, None)
 
         # Add regime_hmm to the predictive models so Meta King gets its probabilities
         if hasattr(self, 'regime_detector') and self.regime_detector is not None:

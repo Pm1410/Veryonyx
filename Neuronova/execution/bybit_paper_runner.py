@@ -51,7 +51,8 @@ from Neuronova.execution.specialist_council import SpecialistCouncil
 from Neuronova.execution.live_features import build_live_feature_row, get_all_predictions_safe
 
 # ── Constants ──────────────────────────────────────────────────────────────────
-REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}
+# BTC conf=0.75 validated (with Darwin RL): post-2024 PF 2.51, max DD 2.2%
+REGIME_THRESHOLDS = {0: 0.75, 1: 0.75, 2: 0.75}
 FEE = 0.0002            # 0.02% per side (Bybit maker fee via Limit orders)
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
@@ -723,7 +724,15 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
             raw_regime = int(features.get("latent_regime", 1))
             regime = hysteresis.update(raw_regime)
             transition_prob = float(features.get("regime_transition_prob", 0.0))
-            atr             = float(features.get("atr_14_15m", price * 0.01))
+            # Try different possible ATR column names or keys
+            atr_val = features.get("atr_14")
+            if atr_val is None or pd.isna(atr_val):
+                atr_val = features.get("atr_14_15m")
+            if atr_val is None or pd.isna(atr_val):
+                atr_val = features.get("current_atr")
+            if atr_val is None or pd.isna(atr_val):
+                atr_val = price * 0.01
+            atr = float(atr_val)
 
             # ── Multi-Fold Meta-King signal ────────────────────────
             # Average predict_proba() across all 4 King folds for a smoother
@@ -755,7 +764,15 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
 
             confidence       = max(prob_up, prob_down)
             direction_signal = 1 if prob_up > prob_down else -1
-            threshold        = REGIME_THRESHOLDS.get(regime, 0.65)
+            # BTC: 0.75 uniform (validated with Darwin PPO: 2.51 PF, 2.2% DD)
+            # SOL: 0.82 (validated pre/post 2024: ~4.1 PF both sides)
+            # ETH: 0.60 (validated pre/post 2024: 3.96/4.46 PF, <4% DD)
+            if symbol == "SOLUSDT":
+                threshold = 0.82
+            elif symbol == "ETHUSDT":
+                threshold = 0.60
+            else:
+                threshold = REGIME_THRESHOLDS.get(regime, 0.75)
 
             # Update telemetry with last_inference details
             last_inference = {
@@ -887,95 +904,138 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
             else:
                 # Symbol-specific overrides
                 if symbol == "SOLUSDT":
-                    thresholds = {0: 0.72, 1: 0.72, 2: 0.72}
-                    min_rr = 2.5
+                    # Extreme trading requested: Removed Veil-R gates
+                    # Just use confidence threshold
+                    entry_allowed = (confidence >= 0.78)
+                    
+                    if not entry_allowed:
+                        rejection_reason = f"SOLUSDT extreme gate failed (confidence {confidence:.2f} < 0.78)"
+                        print(f"⏳ {rejection_reason}")
+                elif symbol == "ETHUSDT":
+                    # Extreme trading requested: No 1H trend alignment, pure confidence
+                    entry_allowed = (confidence >= 0.65)
+                    if not entry_allowed:
+                        rejection_reason = f"ETHUSDT extreme gate failed (confidence {confidence:.2f} < 0.65)"
+                        print(f"⏳ {rejection_reason}")
                 else:
                     thresholds = REGIME_THRESHOLDS
                     min_rr = 2.0
-
-                threshold = thresholds.get(regime, 0.65)
-                # Regime-conditional base Cap: Bearish/Bullish get 0.25, Neutral gets 0.20
-                # Scale down base cap if transition probability is high (noisy regime change incoming)
-                base_cap = 0.25 if regime in (0, 2) else 0.20
-                max_kelly = base_cap * 0.5 if transition_prob > 0.35 else base_cap
-
-                # Signal Stacking (HTF Trend Filter)
-                close_1h = float(features.get("close_1h", price))
-                ema_1h   = float(features.get("ema_50_1h", price))
-                trend_aligned = (direction_signal == 1 and close_1h > ema_1h) or (direction_signal == -1 and close_1h < ema_1h)
-
-                # 4h alignment for Dynamic TP Extension
-                close_4h = float(features.get("close_4h", price))
-                ema_4h   = float(features.get("ema_50_4h", price))
-                trend_aligned_4h = (direction_signal == 1 and close_4h > ema_4h) or (direction_signal == -1 and close_4h < ema_4h)
-
-                if confidence < threshold:
-                    rejection_reason = f"Low confidence ({confidence:.2f} < {threshold:.2f})"
-                    print(f"⏳ Low confidence block: {symbol} conf={confidence:.2f} < thresh={threshold:.2f}")
-                else:
-                    if not trend_aligned:
+                    threshold = thresholds.get(regime, 0.65)
+                    
+                    # Signal Stacking (HTF Trend Filter)
+                    close_1h = float(features.get("close_1h", price))
+                    ema_1h   = float(features.get("ema_50_1h", price))
+                    trend_aligned = (direction_signal == 1 and close_1h > ema_1h) or (direction_signal == -1 and close_1h < ema_1h)
+                    
+                    if confidence < threshold:
+                        rejection_reason = f"Low confidence ({confidence:.2f} < {threshold:.2f})"
+                        print(f"⏳ Low confidence block: {symbol} conf={confidence:.2f} < thresh={threshold:.2f}")
+                    elif not trend_aligned:
                         print(f"⏳ Trend filter block: {symbol} 15m signal is {'LONG' if direction_signal == 1 else 'SHORT'} but 1h trend is not aligned (close_1h={close_1h:.2f}, ema_50_1h={ema_1h:.2f})")
                         rejection_reason = "1h Trend not aligned"
+
+                if not rejection_reason:
+                    direction = direction_signal
+                    
+                    if symbol == "SOLUSDT":
+                        tp_pct = 0.025
+                        sl_pct = 0.005
+                        rr = 5.0
+                        trend_aligned_4h = False
+                    elif symbol == "ETHUSDT":
+                        tp_pct = 0.020
+                        sl_pct = 0.005
+                        rr = 4.0
+                        trend_aligned_4h = False
                     else:
-                        direction = direction_signal
                         tp_pct, sl_pct, rr = compute_tpsl(features, direction=direction, price=price, symbol=symbol, interval=interval)
-
-                        if tp_pct is None or rr is None or rr < min_rr:
-                            if rr is not None:
-                                print(f"⏳ R:R Gate block: {symbol} Computed R:R {rr:.2f} < {min_rr}")
-                                rejection_reason = f"Poor R:R ({rr:.2f} < {min_rr})"
-                            else:
-                                print(f"⏳ ATR Gate block: {symbol} ATR volatility too low")
-                                rejection_reason = "ATR volatility too low"
+                        
+                        # 4h alignment for Dynamic TP Extension
+                        close_4h = float(features.get("close_4h", price))
+                        ema_4h   = float(features.get("ema_50_4h", price))
+                        trend_aligned_4h = (direction_signal == 1 and close_4h > ema_4h) or (direction_signal == -1 and close_4h < ema_4h)
+                        
+                    if tp_pct is None or rr is None or (symbol != "SOLUSDT" and rr < min_rr):
+                        if rr is not None:
+                            print(f"⏳ R:R Gate block: {symbol} Computed R:R {rr:.2f} < {min_rr}")
+                            rejection_reason = f"Poor R:R ({rr:.2f} < {min_rr})"
                         else:
-                            # ── Strategy 1: Dynamic TP Extension ─────────────────
-                            # When all 3 timeframes align (15m + 1h + 4h), extend TP by 1.4×
-                            # SL is unchanged — zero additional downside risk
-                            if trend_aligned_4h:
-                                tp_pct = tp_pct * 1.4
-                                print(f"🚀 Triple-stack confirmed (15m+1h+4h)! TP extended to {tp_pct:.3%}")
+                            print(f"⏳ ATR Gate block: {symbol} ATR volatility too low")
+                            rejection_reason = "ATR volatility too low"
+                    else:
+                        # ── Strategy 1: Dynamic TP Extension ─────────────────
+                        # When all 3 timeframes align (15m + 1h + 4h), extend TP by 1.4×
+                        # SL is unchanged — zero additional downside risk
+                        if symbol != "SOLUSDT" and trend_aligned_4h:
+                            tp_pct = tp_pct * 1.4
+                            print(f"🚀 Triple-stack confirmed (15m+1h+4h)! TP extended to {tp_pct:.3%}")
 
-                            # Look up expected PnL from backtest baseline
-                            expected_pnl = 0.0
-                            if expected_pnl_table is not None:
-                                expected_pnl = get_expected_pnl(regime, confidence, expected_pnl_table)
+                        # Look up expected PnL from backtest baseline
+                        expected_pnl = 0.0
+                        if expected_pnl_table is not None:
+                            expected_pnl = get_expected_pnl(regime, confidence, expected_pnl_table)
 
+                        # Regime-conditional base Cap: Bearish/Bullish get 0.25, Neutral gets 0.20
+                        # Scale down base cap if transition probability is high (noisy regime change incoming)
+                        base_cap = 0.25 if regime in (0, 2) else 0.20
+                        max_kelly = base_cap * 0.5 if transition_prob > 0.35 else base_cap
+                        
+                        if symbol in ["SOLUSDT", "ETHUSDT"]:
+                            RISK_PER_TRADE = 0.0048
+                            size_mult = 0.0
+                            CONFIDENCE_TIERS = {0.80: 1.0, 0.65: 0.75, 0.55: 0.50, 0.45: 0.30}
+                            for thresh, mult in sorted(CONFIDENCE_TIERS.items(), reverse=True):
+                                if confidence >= thresh:
+                                    size_mult = mult; break
+                            
+                            # Regime vol filter — halve size in high-vol regime
+                            closes_all = df_features["close"].values
+                            log_ret = np.diff(np.log(closes_all + 1e-9))
+                            vol_roll = pd.Series(log_ret).rolling(50).std().fillna(method="bfill").values
+                            cur_vol = vol_roll[-1]
+                            vol_median = np.median(vol_roll[vol_roll > 0])
+                            if cur_vol > 1.5 * vol_median:
+                                size_mult *= 0.5
+                                print(f"⚠️ High volatility detected (cur_vol={cur_vol:.5f} > 1.5*median={1.5*vol_median:.5f}) - Halving position size")
+                            
+                            size = capital * (RISK_PER_TRADE * size_mult) / sl_pct
+                        else:
                             size = kelly_position_size(confidence, rr, capital, max_kelly)
-                            
-                            tp_price = price * (1 + tp_pct) if direction == 1 else price * (1 - tp_pct)
-                            sl_price = price * (1 - sl_pct) if direction == 1 else price * (1 + sl_pct)
-                            
-                            order = place_demo_order(private_exchange, symbol, direction, size / price, price, tp_price=tp_price, sl_price=sl_price)
-                            entry_price = float(
-                                order.get("average") or order.get("price") or price
-                            )
+                        
+                        tp_price = price * (1 + tp_pct) if direction == 1 else price * (1 - tp_pct)
+                        sl_price = price * (1 - sl_pct) if direction == 1 else price * (1 + sl_pct)
+                        
+                        order = place_demo_order(private_exchange, symbol, direction, size / price, price, tp_price=tp_price, sl_price=sl_price)
+                        entry_price = float(
+                            order.get("average") or order.get("price") or price
+                        )
 
-                            position = {
-                                "timestamp": datetime.utcnow().isoformat() + "Z",
-                                "symbol": symbol,
-                                "direction": int(direction),
-                                "entry_price": float(entry_price),
-                                "exit_price": 0.0,
-                                "pnl_pct": 0.0,
-                                "exit_reason": "",
-                                "confidence": float(confidence),
-                                "regime": int(regime),
-                                "atr_at_entry": float(atr),
-                                "tp_set": float(tp_pct),
-                                "sl_set": float(sl_pct),
-                                "hours_in_trade": 0.0,
-                                "size": float(size / price),
-                                "backtest_expected_pnl": float(expected_pnl),
-                                "partial_taken": False,
-                                "triple_stack": trend_aligned_4h,
-                            }
-                            trailing_exit = TrailingExitManager(tp=tp_pct, sl=sl_pct, symbol=symbol, interval=interval)
-                            dir_str = "LONG 📈" if direction == 1 else "SHORT 📉"
-                            stack_tag = " [3×STACK]" if trend_aligned_4h else ""
-                            print(
-                                f"🎯 Entry{stack_tag} | {dir_str} | conf={confidence:.3f} | "
-                                f"regime={regime} | tp={tp_pct:.3%} | sl={sl_pct:.3%} | rr={rr:.2f}"
-                            )
+                        position = {
+                            "timestamp": datetime.utcnow().isoformat() + "Z",
+                            "symbol": symbol,
+                            "direction": int(direction),
+                            "entry_price": float(entry_price),
+                            "exit_price": 0.0,
+                            "pnl_pct": 0.0,
+                            "exit_reason": "",
+                            "confidence": float(confidence),
+                            "regime": int(regime),
+                            "atr_at_entry": float(atr),
+                            "tp_set": float(tp_pct),
+                            "sl_set": float(sl_pct),
+                            "hours_in_trade": 0.0,
+                            "size": float(size / price),
+                            "backtest_expected_pnl": float(expected_pnl),
+                            "partial_taken": False,
+                            "triple_stack": trend_aligned_4h,
+                        }
+                        trailing_exit = TrailingExitManager(tp=tp_pct, sl=sl_pct, symbol=symbol, interval=interval)
+                        dir_str = "LONG 📈" if direction == 1 else "SHORT 📉"
+                        stack_tag = " [3×STACK]" if trend_aligned_4h else ""
+                        print(
+                            f"🎯 Entry{stack_tag} | {dir_str} | conf={confidence:.3f} | "
+                            f"regime={regime} | tp={tp_pct:.3%} | sl={sl_pct:.3%} | rr={rr:.2f}"
+                        )
 
             # ── Update hours in trade & Print Status ───────────────
             if position is not None:

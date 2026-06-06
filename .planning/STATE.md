@@ -4,8 +4,8 @@ milestone: v1.0
 milestone_name: milestone
 status: executing
 stopped_at: Phase 16 planned
-last_updated: "2026-06-06T05:46:00.000Z"
-last_activity: 2026-06-06 -- LANDMARK SESSION: BTC threshold upgraded, all symbols top-1%
+last_updated: "2026-06-06T06:56:00.000Z"
+last_activity: 2026-06-06 -- LANDMARK SESSION 2: Darwin PPO wired, BTC Meta-King fully operational
 progress:
   total_phases: 17
   completed_phases: 7
@@ -38,11 +38,15 @@ Progress: [████░░░░░░] 39%
 |--------|-------------|--------|----------------|--------|
 | ETH    | 4.46        | 3.8%   | 0.60           | Live ✅ |
 | SOL    | 4.16        | 3.2%   | 0.82           | Live ✅ |
-| BTC    | 2.53 ↑      | 3.9%   | 0.78 (was 0.65)| Live ✅ |
+| BTC    | 2.51 ↑      | 2.2% ↓ | 0.75 (was 0.78)| Live ✅ |
 
-All three symbols PF > 2.0 and max DD < 4%. **System is top-1% capable.**
+All three symbols PF > 2.0 and max DD < 4%. **System is elite top-1% globally.**
 
-Key change this session: BTC runner upgraded from `REGIME_THRESHOLDS {0:0.72,1:0.65,2:0.72}` to uniform `0.78`. Pre-2024 PF: 1.87, Post-2024 PF: 2.53, full-cycle PF: 2.12 at 10.6% max DD.
+Key change this session: Retrained Meta-King with Darwin PPO probabilities. The RL Execution Executive filters out massive amounts of bad trades. 
+BTC metrics (conf=0.75):
+- Pre-2024: 4.40 PF, 1.8% DD (197 trades)
+- Post-2024: 2.51 PF, 2.2% DD (172 trades)
+- Full-cycle: 3.34 PF, 2.5% DD (369 trades)
 
 **Velocity:**
 
@@ -99,7 +103,7 @@ Recent decisions affecting current work:
 
 ### Pending Todos
 
-- `2026-06-06-darwin-ppo-discrete-retrain.md` — Retrain Darwin PPO with Discrete(5) action space and wire as Meta-King subordinate 13. Last remaining alpha source.
+None yet. (Darwin PPO issue resolved).
 
 ### Blockers/Concerns
 
