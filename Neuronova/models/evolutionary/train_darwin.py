@@ -50,9 +50,9 @@ class NoDaemonPool(mp.pool.Pool):
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] 🧬 %(levelname)s: %(message)s')
 
 # === Constants ===
-ELITE_DIR = "Neuronova/models/evolutionary/elite_agents"
-GRAVEYARD_DIR = "Neuronova/models/evolutionary/graveyard"
-MODELS_DIR = "Neuronova/models_trained"
+ELITE_DIR = os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/models/evolutionary/elite_agents"))
+GRAVEYARD_DIR = os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/models/evolutionary/graveyard"))
+MODELS_DIR = os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/models_trained"))
 
 def train_single_agent(args):
     aid, i = args
@@ -77,8 +77,8 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
     device = "cpu"
     torch.set_num_threads(1)
     
-    # 1. Load full 3-symbol dictionary matching model training data structure
-    symbols = [symbol] + [s for s in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] if s != symbol]
+    # 1. Load full dictionary for the requested symbol
+    symbols = [symbol]
     if df_dict is not None:
         full_df_dict = df_dict
     else:
@@ -115,9 +115,9 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
     imagined_data = {}
     for sym in symbols:
         imagined_data[sym] = {}
-        latent_path = f"Neuronova/data/{sym}/{interval}/imagined_latents.csv"
+        latent_path = os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/data", sym, interval, "imagined_latents.csv"))
         if not os.path.exists(latent_path):
-            latent_path = f"data/{sym}/{interval}/imagined_latents.csv"
+            latent_path = os.path.abspath(os.path.join(PROJECT_ROOT, "data", sym, interval, "imagined_latents.csv"))
         if os.path.exists(latent_path):
             df_lat = pd.read_csv(latent_path)
             df_lat = df_lat.select_dtypes(include=[np.number])
@@ -142,13 +142,13 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
     total_input_dim = env.observation_space.shape[0]
     
     fusion_encoder = FusionEncoder(input_dim=total_input_dim, output_dim=22).to(device)
-    fusion_path = "Neuronova/models/trained/Assets/Global/Predictive Models/fusion_encoder/fusion_encoder_weights.pth"
+    fusion_path = os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/models/trained/Assets/Global/Predictive Models/fusion_encoder/fusion_encoder_weights.pth"))
     if os.path.exists(fusion_path):
         fusion_encoder.load_state_dict(torch.load(fusion_path, map_location=device))
     fusion_encoder.eval()
     
     # Load policy
-    policy = DreamerPPOPolicy(obs_dim=22, action_dim=3).to(device)
+    policy = DreamerPPOPolicy(obs_dim=22, action_dim=5).to(device)
     policy.load_state_dict(torch.load(policy_path, map_location=device))
     policy.eval()
     
@@ -176,43 +176,25 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
             
         probs = torch.softmax(logits, dim=-1).flatten().detach().cpu().numpy()
         
-        # Map PPO policy execution decision to directional probabilities for backtest_king.
-        # obs is: p_up, p_nt, p_dn, conf, pos, unrealized_pnl, ...
-        p_up_forecast = float(obs[0])
-        p_nt_forecast = float(obs[1])
-        p_dn_forecast = float(obs[2])
+        # Action space: 0=DO_NOTHING, 1=LONG, 2=SHORT, 3=CLOSE, 4=REDUCE
+        # Normalize over the 3 core entry decisions for Meta-King
+        core_sum = float(probs[0] + probs[1] + probs[2]) + 1e-9
+        prob_flat = float(probs[0] / core_sum)
+        prob_long = float(probs[1] / core_sum)
+        prob_short = float(probs[2] / core_sum)
         
-        if p_up_forecast > p_dn_forecast and p_up_forecast > p_nt_forecast:
-            king_signal = 1  # BUY/LONG
-        elif p_dn_forecast > p_up_forecast and p_dn_forecast > p_nt_forecast:
-            king_signal = -1 # SELL/SHORT
-        else:
-            king_signal = 0  # NEUTRAL
-            
-        agent_action = int(np.argmax(probs))
-        if king_signal == 1 and agent_action == 1:
-            prob_up = 1.0
-            prob_down = 0.0
-            prob_neutral = 0.0
-        elif king_signal == -1 and agent_action == 1:
-            prob_up = 0.0
-            prob_down = 1.0
-            prob_neutral = 0.0
-        else:
-            prob_up = 0.0
-            prob_down = 0.0
-            prob_neutral = 1.0
+        agent_action = int(np.argmax([prob_short, prob_flat, prob_long]))
             
         records.append({
             "timestamp": ts,
-            "prob_down": prob_down,
-            "prob_neutral": prob_neutral,
-            "prob_up": prob_up,
+            "prob_down": prob_short,
+            "prob_neutral": prob_flat,
+            "prob_up": prob_long,
             "model": model_name
         })
         
-        # Step env with the policy chosen action
-        action = int(np.argmax(probs))
+        # Step env with the chosen action
+        action = agent_action
         env_action = {s: action for s in env.symbols}
         step_result = env.step(env_action)
         if len(step_result) == 5:
@@ -224,6 +206,15 @@ def generate_rl_oof_preds(policy_path, encoder_path, df_dict, symbol, interval, 
             
     df_preds = pd.DataFrame(records)
     df_preds["timestamp"] = pd.to_datetime(df_preds["timestamp"])
+    
+    # Enforce EXACT length parity with predictive models (drop embargo/purged rows)
+    reference_path = os.path.abspath(os.path.join(PROJECT_ROOT, f"Neuronova/data/processed/{symbol}/{interval}/soft_preds/tcn_ssl_ensemble_oof.parquet"))
+    if os.path.exists(reference_path):
+        ref_df = pd.read_parquet(reference_path)
+        ref_df["timestamp"] = pd.to_datetime(ref_df["timestamp"])
+        df_preds = df_preds[df_preds["timestamp"].isin(ref_df["timestamp"])].reset_index(drop=True)
+        info(f"⚖️ Trimmed Darwin OOF length to match exact reference: {len(df_preds)} rows")
+        
     df_preds.to_parquet(out_path, index=False)
     info(f"🧬 Exported OOF predictions for {model_name} to {out_path} ({len(df_preds)} rows)")
 
@@ -308,10 +299,10 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     # Pre-load data for soft preds to speed up
     df_dict = {
         symbol: {
-            interval: pd.read_parquet(f"Neuronova/data/{symbol}/{interval}/labeled.parquet")
+            interval: pd.read_parquet(os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/data", symbol, interval, "labeled.parquet")))
         }
     }
-    encoder_path = f"Neuronova/models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/{symbol}_{interval}_encoder.pth"
+    encoder_path = os.path.abspath(os.path.join(PROJECT_ROOT, f"Neuronova/models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/{symbol}_{interval}_encoder.pth"))
     
     for rank, (aid, score, metrics) in enumerate(elites):
         info(f"🌟 Elite Candidate {rank+1}/{TOP_K}: {aid} (Score: {score:.4f})")
@@ -330,9 +321,9 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
         registry[aid]["score"] = score
         
         # Save soft prediction OOF file
-        soft_pred_dir = f"Neuronova/data/processed/{symbol}/{interval}/soft_preds"
+        soft_pred_dir = os.path.abspath(os.path.join(PROJECT_ROOT, f"Neuronova/data/processed/{symbol}/{interval}/soft_preds"))
         os.makedirs(soft_pred_dir, exist_ok=True)
-        out_path = f"{soft_pred_dir}/darwin_{rank}_oof.parquet"
+        out_path = os.path.join(soft_pred_dir, f"darwin_{rank}_oof.parquet")
         policy_path = os.path.join(dst_path, "ppo_policy.pth")
         
         if os.path.exists(policy_path):
@@ -340,7 +331,7 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
                 generate_rl_oof_preds(
                     policy_path=policy_path,
                     encoder_path=encoder_path,
-                    df_dict=df_dict,
+                    df_dict=None,
                     symbol=symbol,
                     interval=interval,
                     out_path=out_path,
@@ -359,9 +350,10 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
         dst_path = os.path.join(GRAVEYARD_DIR, aid)
         
         # Save performance metrics to JSON in model directory before moving
-        metrics_json = os.path.join(src_path, "performance_metrics.json")
-        with open(metrics_json, "w") as f:
-            json.dump(metrics, f, indent=2)
+        if os.path.exists(src_path):
+            metrics_json = os.path.join(src_path, "performance_metrics.json")
+            with open(metrics_json, "w") as f:
+                json.dump(metrics, f, indent=2)
             
         # Move to graveyard
         if os.path.exists(dst_path):
@@ -380,7 +372,7 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbol", type=str, default="SOLUSDT")
+    parser.add_argument("--symbol", type=str, default="AVAXUSDT")
     parser.add_argument("--interval", type=str, default="15m")
     args = parser.parse_args()
     

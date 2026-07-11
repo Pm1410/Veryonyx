@@ -42,7 +42,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # === Paths ===
 ENCODER_BASE_PATH = os.path.join(ROOT, "models", "trained", "ssl")
-WORLD_MODEL_DIR = os.path.join(ROOT, config["world_model"].get("path", ""))
+WORLD_MODEL_DIR = os.path.join(ROOT, "models", "trained", "Assets")
 PPO_POLICY_PATH = os.path.join(ROOT, config["ppo"].get("policy_path", ""))
 REAL_CSV_DIR = os.path.join(ROOT, "data")
 OUTPUT_DIR = os.path.join(ROOT, "data")
@@ -126,12 +126,19 @@ def generate_imagined_data(symbol: str, timeframe: str):
                 device=DEVICE
             )
             _log.info(f"🔗 SSL Encoder loaded: {encoder_path}")
+            
+            chk_input_dim = encoder.input_proj.in_features
+            if obs_data.shape[1] > chk_input_dim:
+                obs_data = obs_data[:, :chk_input_dim]
+            elif obs_data.shape[1] < chk_input_dim:
+                padding = np.zeros((obs_data.shape[0], chk_input_dim - obs_data.shape[1]), dtype=obs_data.dtype)
+                obs_data = np.concatenate([obs_data, padding], axis=1)
         except Exception as e:
             _log.error(f"❌ Failed to load SSL Encoder: {e}")
             return
 
     # === Load World Model ===
-    wm_path = os.path.join(WORLD_MODEL_DIR, f"{symbol}_{timeframe}_world_model.pth")
+    wm_path = os.path.join(WORLD_MODEL_DIR, symbol, timeframe, "Reinforcement Learning", "world_model", f"{symbol}_{timeframe}_world_model.pth")
     if not os.path.exists(wm_path):
         _log.error(f"❌ World Model missing: {wm_path}")
         return
@@ -143,6 +150,7 @@ def generate_imagined_data(symbol: str, timeframe: str):
 
     # === Latent Rollouts (Batched for speed) ===
     imagined_data = []
+    all_latents = []
     batch_size = 512
     
     for i in tqdm(range(0, len(obs_data), batch_size), desc=f"🌌 Imagining {symbol}-{timeframe}", disable=not sys.stdout.isatty()):
@@ -159,6 +167,8 @@ def generate_imagined_data(symbol: str, timeframe: str):
         with torch.no_grad():
             latent = world_model.encode(encoded)
             if isinstance(latent, tuple): latent = latent[0]
+            
+        all_latents.append(latent.detach().cpu().numpy())
 
         # Track initial feature_0 (assumed to be price/return)
         with torch.no_grad():
@@ -191,6 +201,12 @@ def generate_imagined_data(symbol: str, timeframe: str):
     
     imagined_df.to_parquet(output_parquet, index=False)
     _log.success(f"✅ Imagined {symbol}-{timeframe} → {output_parquet}")
+
+    # Save latents for PPO training
+    latents_out = np.concatenate(all_latents, axis=0)
+    latents_npy = os.path.join(OUTPUT_DIR, symbol, timeframe, "imagined_latents.npy")
+    np.save(latents_npy, latents_out)
+    _log.success(f"✅ Saved imagined latents → {latents_npy}")
 
 # === CLI Entrypoint ===
 if __name__ == "__main__":

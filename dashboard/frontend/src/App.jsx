@@ -33,7 +33,15 @@ import {
 
 import './App.css';
 
-const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'];
+const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'AVAXUSDT', 'DOGEUSDT'];
+const SYMBOL_COLORS = {
+  BTCUSDT: '#f59e0b',
+  ETHUSDT: '#8b5cf6',
+  SOLUSDT: '#10b981',
+  BNBUSDT: '#f3ba2f',
+  AVAXUSDT: '#e84142',
+  DOGEUSDT: '#cca352'
+};
 const SPECIALIST_LABELS = {
   lgbm: 'LightGBM Specialist',
   xgboost: 'XGBoost Specialist',
@@ -265,20 +273,16 @@ export default function App() {
   // App state
   const [state, setState] = useState({
     timestamp: null,
-    positions: { BTCUSDT: null, ETHUSDT: null, SOLUSDT: null },
-    kpis: { BTCUSDT: null, ETHUSDT: null, SOLUSDT: null },
-    telemetry: { BTCUSDT: null, ETHUSDT: null, SOLUSDT: null }
+    positions: SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: null }), {}),
+    kpis: SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: null }), {}),
+    telemetry: SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: null }), {})
   });
-  const [runnerStatuses, setRunnerStatuses] = useState({
-    BTCUSDT: 'STOPPED',
-    ETHUSDT: 'STOPPED',
-    SOLUSDT: 'STOPPED'
-  });
-  const [circuitBreakers, setCircuitBreakers] = useState({
-    BTCUSDT: { active_drawdown: 0.0, recent_loss_streak: 0 },
-    ETHUSDT: { active_drawdown: 0.0, recent_loss_streak: 0 },
-    SOLUSDT: { active_drawdown: 0.0, recent_loss_streak: 0 }
-  });
+  const [runnerStatuses, setRunnerStatuses] = useState(
+    SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: 'STOPPED' }), {})
+  );
+  const [circuitBreakers, setCircuitBreakers] = useState(
+    SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: { active_drawdown: 0.0, recent_loss_streak: 0 } }), {})
+  );
   const [trainingStatus, setTrainingStatus] = useState({
     running: false,
     script: '',
@@ -297,9 +301,7 @@ export default function App() {
   // Logs state
   const [activeLogTab, setActiveLogTab] = useState('BTCUSDT');
   const [logBuffers, setLogBuffers] = useState({
-    BTCUSDT: [],
-    ETHUSDT: [],
-    SOLUSDT: [],
+    ...SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: [] }), {}),
     Training: [],
     Backtest: []
   });
@@ -308,20 +310,21 @@ export default function App() {
     BTCUSDT: useRef(null),
     ETHUSDT: useRef(null),
     SOLUSDT: useRef(null),
+    BNBUSDT: useRef(null),
+    AVAXUSDT: useRef(null),
+    DOGEUSDT: useRef(null),
     Training: useRef(null),
     Backtest: useRef(null)
   };
   const logIndicesRef = useRef({
-    BTCUSDT: 0,
-    ETHUSDT: 0,
-    SOLUSDT: 0,
+    ...SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: 0 }), {}),
     Training: 0,
     Backtest: 0
   });
 
   // Backtest form states
   const [backtestModel, setBacktestModel] = useState('king_meta');
-  const [backtestSymbol, setBacktestSymbol] = useState('SOLUSDT');
+  const [backtestSymbol, setBacktestSymbol] = useState('BTCUSDT');
   const [backtestTp, setBacktestTp] = useState(0.015);
   const [backtestSl, setBacktestSl] = useState(0.005);
   const [backtestConfMin, setBacktestConfMin] = useState(0.60);
@@ -332,16 +335,12 @@ export default function App() {
   const [backtestError, setBacktestError] = useState(null);
 
   // Equity & Trade History
-  const [trades, setTrades] = useState({
-    BTCUSDT: [],
-    ETHUSDT: [],
-    SOLUSDT: []
-  });
-  const [chartActiveLines, setChartActiveLines] = useState({
-    BTCUSDT: true,
-    ETHUSDT: true,
-    SOLUSDT: true
-  });
+  const [trades, setTrades] = useState(
+    SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: [] }), {})
+  );
+  const [chartActiveLines, setChartActiveLines] = useState(
+    SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: true }), {})
+  );
   
   // Table Filters
   const [tableFilterSymbol, setTableFilterSymbol] = useState('ALL');
@@ -349,12 +348,17 @@ export default function App() {
   const [tableSortConfig, setTableSortConfig] = useState({ key: 'timestamp', direction: 'desc' });
 
   // Control Form States
-  const [trainingTargetSymbol, setTrainingTargetSymbol] = useState('SOLUSDT');
+  const [trainingTargetSymbol, setTrainingTargetSymbol] = useState('BTCUSDT');
   const [trainingModelType, setTrainingModelType] = useState('lgbm');
   const [actionLoading, setActionLoading] = useState({});
 
   // WS instance ref
   const wsRef = useRef(null);
+
+  // Track previous trade counts to detect new closed trades from KPI diffs
+  const prevTradeCountsRef = useRef(
+    SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: -1 }), {})
+  );
 
   // Initial Load & Load Trades
   useEffect(() => {
@@ -379,6 +383,14 @@ export default function App() {
 
     return () => clearInterval(pollInterval);
   }, [wsConnected]);
+
+  // Safety-net: refresh trades every 60 seconds regardless of WS events
+  useEffect(() => {
+    const tradeRefreshInterval = setInterval(() => {
+      SYMBOLS.forEach(fetchTrades);
+    }, 60000);
+    return () => clearInterval(tradeRefreshInterval);
+  }, []);
 
   // Fetch initial REST states
   const fetchState = async () => {
@@ -491,6 +503,20 @@ export default function App() {
           
           if (data.circuit_breakers) {
             setCircuitBreakers(data.circuit_breakers);
+          }
+
+          // Detect new closed trades by comparing total_trades in KPIs.
+          // If count increased, re-fetch that symbol's trade history so the
+          // equity curve and history table reflect the new closed position.
+          if (data.kpis) {
+            SYMBOLS.forEach(sym => {
+              const newCount = data.kpis[sym]?.total_trades ?? -1;
+              const prevCount = prevTradeCountsRef.current[sym];
+              if (prevCount !== -1 && newCount > prevCount) {
+                fetchTrades(sym);
+              }
+              prevTradeCountsRef.current[sym] = newCount;
+            });
           }
         } 
         else if (data.type === 'log_lines') {
@@ -805,16 +831,14 @@ export default function App() {
     const sortedTimestamps = Array.from(allUniqueTimestamps).sort();
     
     // Build rolling curve
-    let runningPnL = { BTCUSDT: 0.0, ETHUSDT: 0.0, SOLUSDT: 0.0 };
+    let runningPnL = SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: 0.0 }), {});
     const dataPoints = [];
 
     // Initial point
     if (sortedTimestamps.length > 0) {
       dataPoints.push({
         timestamp: 'Initial',
-        BTCUSDT: 0,
-        ETHUSDT: 0,
-        SOLUSDT: 0,
+        ...SYMBOLS.reduce((acc, s) => ({ ...acc, [s]: 0 }), {}),
         Total: 0
       });
     }
@@ -1071,11 +1095,18 @@ export default function App() {
 
                     {/* PnL Output Display */}
                     <div className="pnl-section">
-                      <div className="pnl-row">
+                      <div className="pnl-row" style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
                         <span className="pnl-label">Unrealized PnL</span>
-                        <span className={`pnl-value font-mono ${pos.unrealized_pnl_pct >= 0 ? 'text-success' : 'text-danger'}`}>
-                          {pos.unrealized_pnl_pct >= 0 ? '+' : ''}{(pos.unrealized_pnl_pct * 100).toFixed(2)}%
-                        </span>
+                        <div>
+                          <span className={`pnl-value font-mono ${pos.unrealized_pnl_pct >= 0 ? 'text-success' : 'text-danger'}`}>
+                            {pos.unrealized_pnl_pct >= 0 ? '+' : ''}{(pos.unrealized_pnl_pct * 100).toFixed(2)}%
+                          </span>
+                          {pos.unrealized_net_pnl_pct !== undefined && (
+                            <span className={`font-mono text-xs ${pos.unrealized_net_pnl_pct >= 0 ? 'text-success' : 'text-danger'}`} style={{ marginLeft: '8px', opacity: 0.7 }}>
+                              (Net: {pos.unrealized_net_pnl_pct >= 0 ? '+' : ''}{(pos.unrealized_net_pnl_pct * 100).toFixed(2)}%)
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <div className="pnl-sub-row">
                         <span className="text-muted">Est. USD Value</span>
@@ -1606,33 +1637,18 @@ export default function App() {
                     }}
                   />
                   <Legend verticalAlign="top" height={36} />
-                  {chartActiveLines.BTCUSDT && (
-                    <Line 
-                      type="monotone" 
-                      dataKey="BTCUSDT" 
-                      stroke="#f59e0b" 
-                      strokeWidth={2}
-                      dot={false}
-                    />
-                  )}
-                  {chartActiveLines.ETHUSDT && (
-                    <Line 
-                      type="monotone" 
-                      dataKey="ETHUSDT" 
-                      stroke="#8b5cf6" 
-                      strokeWidth={2}
-                      dot={false}
-                    />
-                  )}
-                  {chartActiveLines.SOLUSDT && (
-                    <Line 
-                      type="monotone" 
-                      dataKey="SOLUSDT" 
-                      stroke="#10b981" 
-                      strokeWidth={2}
-                      dot={false}
-                    />
-                  )}
+                  {SYMBOLS.map(sym => (
+                    chartActiveLines[sym] && (
+                      <Line 
+                        key={sym}
+                        type="monotone" 
+                        dataKey={sym}
+                        stroke={SYMBOL_COLORS[sym] || '#ffffff'}
+                        strokeWidth={2}
+                        dot={false}
+                      />
+                    )
+                  ))}
                   <Line 
                     type="monotone" 
                     dataKey="Total" 

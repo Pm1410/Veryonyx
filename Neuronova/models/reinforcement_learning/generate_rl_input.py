@@ -14,31 +14,22 @@ def load_rl_input_data(symbols=SYMBOLS, timeframes=TIMEFRAMES) -> dict:
     for symbol in symbols:
         rl_data[symbol] = {}
         for tf in timeframes:
-            king_path = os.path.join(PROCESSED_FOLDER, symbol, tf, "soft_preds/king_meta_oof.parquet")
             label_path = os.path.join(DATA_FOLDER, symbol, tf, "labeled.parquet")
             imagined_path = os.path.join(DATA_FOLDER, symbol, tf, "imagined_pnl.parquet")
             
-            if not os.path.exists(king_path) or not os.path.exists(label_path):
+            if not os.path.exists(label_path):
                 print(f"⚠️ Missing paths for {symbol}-{tf}")
                 continue
                 
             try:
-                df_king = pd.read_parquet(king_path)
-                df_label = pd.read_parquet(label_path)
+                df = pd.read_parquet(label_path)
                 
                 # Align timestamps
-                if "timestamp" not in df_king.columns:
-                    df_king = df_king.reset_index()
-                if "timestamp" not in df_label.columns:
-                    df_label = df_label.reset_index()
+                if "timestamp" not in df.columns:
+                    df = df.reset_index()
                     
-                df_king["timestamp"] = pd.to_datetime(df_king["timestamp"])
-                df_label["timestamp"] = pd.to_datetime(df_label["timestamp"])
-                
-                df_king = df_king.set_index("timestamp").sort_index()
-                df_label = df_label.set_index("timestamp").sort_index()
-                
-                df = df_king.join(df_label, how="inner")
+                df["timestamp"] = pd.to_datetime(df["timestamp"])
+                df = df.set_index("timestamp").sort_index()
                 
                 # Merge Imagined PnL
                 if os.path.exists(imagined_path):

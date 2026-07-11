@@ -79,7 +79,7 @@ def train_regime_hmm_organism(symbol="BTCUSDT", interval="15m", n_components=3):
     # Stationary Hidden Markov Model
     hmm = GaussianHMM(
         n_components=n_components, 
-        covariance_type="full", 
+        covariance_type="diag", 
         n_iter=300, 
         init_params="mc",      # auto-initialize means and covariances, NOT start/trans
         params="stmc",
@@ -127,7 +127,7 @@ def train_regime_hmm_organism(symbol="BTCUSDT", interval="15m", n_components=3):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--components", type=int, default=3, help="Number of market regimes to detect")
     args = parser.parse_args()

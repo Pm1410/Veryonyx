@@ -36,7 +36,7 @@ class RewardShaper:
 
         self.clip_rewards = weights.get("clip_rewards", True)
         self.reward_clip_value = weights.get("reward_clip_value", 1.0)
-        self.reward_scale = weights.get("reward_scale", 0.00001)
+        self.reward_scale = 100.0 # Force a sensible scaling factor instead of tiny yaml values
         self.reward_buy = reward.get("reward_buy", 1.0)
         # print(f"Reward Buy: {self.reward_buy}")
         self.reward_sell = reward.get("reward_sell", 1.0)
@@ -70,9 +70,9 @@ class RewardShaper:
                     shaped += self.gamma * self.per_symbol_fn[self.symbol](raw_reward)
         if self.introspect:
             self._debug_log(
-        latent=torch.tensor([[0]]),  # fake input to match signature
-        action_probs=torch.tensor([[0]]),
-        next_latent=torch.tensor([[0]]),
+        latent=torch.tensor([[0.0]]),  # fake input to match signature
+        action_probs=torch.tensor([[0.0]]),
+        next_latent=torch.tensor([[0.0]]),
         decoded=torch.tensor([[0.0, 0.0]]),  # simulate
         reward=torch.tensor([shaped]),
         confidence=torch.tensor([1.0]),
@@ -135,7 +135,6 @@ class RewardShaper:
                 base_reward = 0.0
 
             rewards[i] = base_reward
-        rewards = rewards * self.reward_scale
 
         # 🎲 Add entropy shaping
         if self.use_entropy_bonus:

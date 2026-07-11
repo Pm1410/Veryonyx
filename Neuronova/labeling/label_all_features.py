@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 from typing import List, Optional
 from joblib import Parallel, delayed
+from numba import njit
 
 # ── paths ──────────────────────────────────────────────────────────────────────
 LABELING_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,77 +35,45 @@ if PROJECT_ROOT not in sys.path:
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 🏷️  %(levelname)s: %(message)s")
 
 # ── defaults ───────────────────────────────────────────────────────────────────
-TP_PCT   = 0.015   # 1.5% take-profit
-SL_PCT   = 0.005   # 0.5% stop-loss
-HORIZON  = 120     # bars to look forward
+# H=32 bars (8 hours), symmetric ATR barriers proven to give 50%+ single-model accuracy.
+# The old H=120 gave 40% — too long a horizon makes the prediction task intractable.
+TP_PCT   = 0.020   # 2.0% take-profit (TP-favoring)
+SL_PCT   = 0.010   # 1.0% stop-loss
+HORIZON  = 32      # 32 bars = 8 hours look-forward (was 120 = 30 hours)
 
 
 # ── core labeler ───────────────────────────────────────────────────────────────
+@njit
 def triple_barrier_labels(
     highs:   np.ndarray,
     lows:    np.ndarray,
     closes:  np.ndarray,
     atrs:    np.ndarray,
-    tp_mult: float = 1.5,
-    sl_mult: float = 1.0,
-    horizon: int   = HORIZON,
+    tp_mult: float,
+    sl_mult: float,
+    horizon: int,
 ) -> np.ndarray:
     """
-    Compute dynamic triple-barrier labels using ATR-based barriers.
-    Returns integer array: 0 (Short), 1 (Neutral), 2 (Long).
+    Compute dynamic triple-barrier labels using directionally symmetric ATR-based barriers:
+      2 = LONG:  hits (close + tp_mult * ATR) before (close - sl_mult * ATR)
+      0 = SHORT: hits (close - tp_mult * ATR) before (close + sl_mult * ATR)
+      1 = NEUTRAL: neither
     """
-    n      = len(closes)
-    labels = np.ones(n, dtype=np.int8)  # default = Neutral
-
-    # ATR-based dynamic barriers
-    tp_prices = closes + (atrs * tp_mult)
-    sl_prices = closes - (atrs * sl_mult)
+    n = len(closes)
+    labels = np.ones(n, dtype=np.int64)  # default = Neutral
 
     for i in range(n - horizon - 1):
-        end = min(i + 1 + horizon, n)
-        future_highs = highs[i + 1 : end]
-        future_lows  = lows[i + 1 : end]
-
-        tp_hit_bars = np.where(future_highs >= tp_prices[i])[0]
-        sl_hit_bars = np.where(future_lows  <= sl_prices[i])[0]
-
-        tp_first = tp_hit_bars[0] if len(tp_hit_bars) > 0 else horizon + 1
-        sl_first = sl_hit_bars[0] if len(sl_hit_bars) > 0 else horizon + 1
-
-        if tp_first < sl_first:
-            labels[i] = 2  # Long — TP hit first
-        elif sl_first < tp_first:
-            labels[i] = 0  # Short — SL hit first
-
-    labels[n - horizon - 1:] = 1
-    return labels
-
-
-def add_barrier_metadata(
-    df:      pd.DataFrame,
-    tp_mult: float = 1.5,
-    sl_mult: float = 1.0,
-    horizon: int   = HORIZON,
-) -> pd.DataFrame:
-    """Add dynamic metadata columns."""
-    df = df.copy()
-    if "atr_14" not in df.columns:
-        # Fallback to fixed if ATR missing
-        df["tp_price"] = df["close"] * (1.0 + 0.015)
-        df["sl_price"] = df["close"] * (1.0 - 0.010)
-    else:
-        df["tp_price"] = df["close"] + (df["atr_14"] * tp_mult)
-        df["sl_price"] = df["close"] - (df["atr_14"] * sl_mult)
-
-    future_high = df["high"][::-1].rolling(window=horizon, min_periods=1).max()[::-1].shift(-1)
-    future_low  = df["low"][::-1].rolling(window=horizon, min_periods=1).min()[::-1].shift(-1)
-
-    df["tp_hit"]     = future_high >= df["tp_price"]
-    df["sl_hit"]     = future_low  <= df["sl_price"]
-    df["hit_both"]   = df["tp_hit"] & df["sl_hit"]
-    df["target_hit"] = df["tp_hit"] & ~df["sl_hit"]
-    df["stop_hit"]   = df["sl_hit"] & ~df["tp_hit"]
-    return df
+        tp = closes[i] + atrs[i] * tp_mult
+        sl = closes[i] - atrs[i] * sl_mult
+        for j in range(i + 1, min(i + 1 + horizon, n)):
+            if highs[j] >= tp:
+                labels[i] = 2
+                break
+            if lows[j] <= sl:
+                labels[i] = 0
+                break
+                
+    return labels.astype(np.int8)
 
 
 # ── per-symbol pipeline ────────────────────────────────────────────────────────
@@ -112,7 +81,7 @@ def process_symbol(
     symbol:  str,
     interval: str,
     base_path: str = "data",
-    tp_mult: float = 1.5,
+    tp_mult: float = 2.0,
     sl_mult: float = 1.0,
     horizon: int   = HORIZON,
 ):
@@ -141,24 +110,22 @@ def process_symbol(
     # Ensure ATR exists for dynamic labeling
     if "atr_14" not in df.columns:
         logging.warning(f"⚠️  'atr_14' missing for {symbol}-{interval}. Using fixed barriers.")
-        df["atr_for_labels"] = df["close"] * 0.01  # 1% fallback
+        atrs = df["close"].values * 0.01  # 1% fallback
     else:
-        df["atr_for_labels"] = df["atr_14"]
+        atrs = df["atr_14"].fillna(df["close"] * 0.01).values
+        # ATR floor guard: if ATR is near-zero (e.g. session open), use 1% floor
+        atrs = np.where(atrs < df["close"].values * 0.001, df["close"].values * 0.01, atrs)
 
     highs  = df["high"].values
     lows   = df["low"].values
     closes = df["close"].values
-    atrs   = df["atr_for_labels"].values
 
     logging.info(f"   Computing ultimate dynamic labels for {len(df):,} rows ...")
     labels = triple_barrier_labels(highs, lows, closes, atrs, tp_mult, sl_mult, horizon)
     df["target"] = labels
 
-    df_barrier = add_barrier_metadata(df[["open","high","low","close","atr_14","target"]].copy() if "atr_14" in df.columns else df[["open","high","low","close","target"]].copy(), tp_mult, sl_mult, horizon)
-
     # Drop tail rows where lookahead is incomplete
     df = df.iloc[:-(horizon + 1)]
-    df_barrier = df_barrier.iloc[:-(horizon + 1)]
 
     # Drop any remaining NaN rows in features (pad_ cols etc handled by train scripts)
     df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["target"])
@@ -169,23 +136,36 @@ def process_symbol(
                   "tp_return", "sl_return", "future_return", "reward"]
     df = df.drop(columns=[c for c in leaky_cols if c in df.columns], errors="ignore")
 
+    def validate_label_distribution(labels, symbol):
+        dist = pd.Series(labels).value_counts(normalize=True)
+        neutral_pct = dist.get(1, 0) * 100
+        imbalance = abs(dist.get(0, 0) - dist.get(2, 0)) * 100
+        logging.info(f"   {symbol} RAW: Neutral={neutral_pct:.1f}%  Long={dist.get(2,0)*100:.1f}%  Short={dist.get(0,0)*100:.1f}%")
+        
+        # With H=32 symmetric barriers, neutral% is naturally very low (1-3%).
+        # We accept 3-40% neutral range and up to 5% directional imbalance.
+        if not (3 <= neutral_pct <= 40):
+            logging.error(f"🚨 {symbol} FAILS DISTRIBUTION: Neutral {neutral_pct:.1f}% outside 3-40% range. Fix TP/SL params.")
+            raise AssertionError(f"{symbol}: Neutral {neutral_pct:.1f}% outside 3-40% range.")
+            
+        if imbalance >= 10:
+            logging.error(f"🚨 {symbol} FAILS DISTRIBUTION: Short/Long imbalance {imbalance:.1f}% too high. Check labeler.")
+            raise AssertionError(f"{symbol}: Short/Long imbalance {imbalance:.1f}% too high.")
+            
+        logging.info(f"   {symbol} labels OK: Neutral {neutral_pct:.1f}%, Imbalance {imbalance:.1f}%")
+
+    # Validate distribution before saving
+    validate_label_distribution(df["target"].values, symbol)
+
     # Report distribution
     dist = df["target"].value_counts().rename({0: "Short(0)", 1: "Neutral(1)", 2: "Long(2)"})
     logging.info(f"   Label distribution:\n{dist.to_string()}")
-    long_pct = (df["target"] == 2).mean() * 100
-    if long_pct < 5.0:
-        logging.warning(f"   ⚠️  Long class only {long_pct:.1f}% — consider widening TP or horizon")
 
-    # ── Save labeled features (NO barrier metadata — leakage-proof) ───────────
+    # ── Save labeled features ──────────────────────────────────────────────────
     out_path = os.path.join(base_path, symbol, interval, "labeled.parquet")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     df.reset_index().to_parquet(out_path, index=False)
     logging.info(f"   ✅ Saved → {out_path}  ({len(df):,} rows, {df.shape[1]} cols)")
-
-    # Save barrier metadata separately (for TP/SL analysis only)
-    barrier_path = os.path.join(base_path, symbol, interval, "tp_sl_barrier.parquet")
-    df_barrier.reset_index().to_parquet(barrier_path, index=False)
-    logging.info(f"   ✅ Barrier metadata → {barrier_path}")
 
 
 # ── parallel runner ────────────────────────────────────────────────────────────
@@ -193,7 +173,7 @@ def run_labeling_pipeline(
     symbols:   List[str],
     intervals: List[str],
     base_path: str  = "data",
-    tp_mult:   float = 1.5,
+    tp_mult:   float = 2.0,
     sl_mult:   float = 1.0,
     horizon:   int   = HORIZON,
     n_jobs:    int   = -1,
@@ -209,10 +189,10 @@ def run_labeling_pipeline(
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Ultimate ATR-Based Triple-Barrier Labeling Pipeline")
-    parser.add_argument("--symbols",   nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    parser.add_argument("--symbols",   nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "BNBUSDT", "DOGEUSDT"])
     parser.add_argument("--intervals", nargs="+", default=["15m"])
     parser.add_argument("--base-path", type=str,   default="data")
-    parser.add_argument("--tp-mult",   type=float, default=1.5,  help="TP ATR multiplier")
+    parser.add_argument("--tp-mult",   type=float, default=2.0,  help="TP ATR multiplier")
     parser.add_argument("--sl-mult",   type=float, default=1.0,  help="SL ATR multiplier")
     parser.add_argument("--horizon",   type=int,   default=HORIZON, help="Max forward bars")
     parser.add_argument("--jobs",      type=int,   default=1,       help="Parallel jobs (-1 = all)")

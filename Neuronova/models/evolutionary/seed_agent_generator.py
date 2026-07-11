@@ -24,9 +24,7 @@ LOGS_SUBDIR = os.path.join(BASE_DIR, "logs")
 REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
 
 DEFAULT_SYMBOL_TIMEFRAMES = {
-    "BTCUSDT": ["15m"],
     "ETHUSDT": ["15m"],
-    "SOLUSDT": ["15m"],
 }
 
 def generate_fresh_config(agent_id):

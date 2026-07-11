@@ -17,8 +17,8 @@ REGISTRY_PATH = "Neuronova/models/evolutionary/model_registry.json"
 MODELS_DIR = "Neuronova/models_trained"
 GRAVEYARD_DIR = "Neuronova/models/evolutionary/graveyard"
 SNAPSHOT_DIR = "Neuronova/models/evolutionary/snapshots"
-MAX_POPULATION = 6
-TOP_K = 3
+MAX_POPULATION = 3
+TOP_K = 1
 MIN_SCORE = 0.65
 
 
@@ -250,5 +250,5 @@ if __name__ == "__main__":
         info(f"🧪 {agent['id']} → mock score: {score}")
 
     update_registry(population, mock_scores)
-    survivors = prune_weak_agents(population, mock_scores, config={})
+    survivors, _ = prune_weak_agents(population, mock_scores, config={})
     info(f"🌱 Survivors: {[a['id'] for a in survivors]}")

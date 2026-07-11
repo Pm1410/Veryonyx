@@ -33,15 +33,15 @@ logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 👑 %(levelname)s
 
 # ── Config ────────────────────────────────────────────────────────────────────
 START_BALANCE       = 10_000
-TAKE_PROFIT         = 0.015       # 1.5% — matches triple-barrier label TP
-STOP_LOSS           = 0.005       # 0.5% — tight SL for good R:R at 67% precision
+TAKE_PROFIT         = 0.020       # 2.0% — matches triple-barrier label TP
+STOP_LOSS           = 0.010       # 1.0% — matches triple-barrier label SL
 HOLD_PERIOD         = 120         # 30 hours — give enough time to hit 1.5% TP on low vol BTC
-FEE                 = 0.0012      # 0.12% strict round-trip taker
-SPREAD              = 0.0002      # bid-ask spread half-cost (Binance futures ~0.02%)
+FEE                 = 0.0006      # 0.06% realistic Bybit round-trip (Maker Entry 0.02%, Taker Exit 0.04%)
+SPREAD              = 0.0001      # bid-ask spread half-cost (Bybit BTCUSDT spread is very tight)
 SLIPPAGE_VOL_MULT   = 0.02        # slippage = 0.02 × local_vol (realistic for liquid perps)
 BORROW_RATE_PER_CANDLE = 0.000003  # ~0.03% daily funding on shorts
-KELLY_FRACTION      = 0.25        # fractional Kelly
-MAX_POSITION_PCT    = 0.20        # never risk >20% of balance
+KELLY_FRACTION      = 0.52        # fractional Kelly (Yields ~1% account risk per trade)
+MAX_POSITION_PCT    = 0.50        # never risk >50% of balance
 CONFIDENCE_MIN      = 0.60        # min prob on winning class (high conviction required)
 MIN_TRADE_GAP       = 6           # min candles between trades (avoid firing every bar)
 CONFIDENCE_TIERS    = {           # size multiplier by confidence band
@@ -67,10 +67,6 @@ MODEL_OOF_FILES = {
     "tft": "tft_ensemble_oof.parquet",
     "neuralode": "augmentedode_transformer_oof.parquet",
     "darwin_0": "darwin_0_oof.parquet",
-    "darwin_1": "darwin_1_oof.parquet",
-    "darwin_2": "darwin_2_oof.parquet",
-    "darwin_3": "darwin_3_oof.parquet",
-    "darwin_4": "darwin_4_oof.parquet",
 }
 
 def load_predictions(symbol, interval, model):
@@ -141,7 +137,8 @@ def underwater_pct(curve):
 # ── Core Simulation ───────────────────────────────────────────────────────────
 def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
              conf_min=CONFIDENCE_MIN, hold_period=HOLD_PERIOD,
-             use_dynamic=False, tp_mult=1.5, sl_mult=2.0):
+             use_dynamic=False, tp_mult=2.0, sl_mult=1.0, symbol=None,
+             vol_thresh_override=None, oi_thresh_override=None):
 
     merged = price_df.join(pred_df[["prob_down", "prob_neutral", "prob_up"]], how="inner").dropna()
     if len(merged) < 500:
@@ -156,6 +153,13 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
     p_neut = merged["prob_neutral"].values
     p_up   = merged["prob_up"].values
     n      = len(merged)
+
+    vol_pct_30h = merged["vol_percentile_30h"].values if "vol_percentile_30h" in merged.columns else np.ones(n)
+    oi_pct_30h  = merged["oi_delta_percentile_30h"].values if "oi_delta_percentile_30h" in merged.columns else np.zeros(n)
+    
+    adx_4h      = merged["adx_4h"].values if "adx_4h" in merged.columns else np.zeros(n)
+    adx_pos_4h  = merged["adx_pos_4h"].values if "adx_pos_4h" in merged.columns else np.zeros(n)
+    adx_neg_4h  = merged["adx_neg_4h"].values if "adx_neg_4h" in merged.columns else np.zeros(n)
 
     # Rolling volatility (std of returns over 50 candles)
     log_ret = np.diff(np.log(closes + 1e-9))
@@ -177,6 +181,10 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
     
     atr = tr.rolling(14).mean().fillna(method="bfill").values
     atr_pct = atr / closes_s.values
+    
+    # Calculate EMA50 and EMA200 for bull grind detection
+    ema50 = closes_s.ewm(span=50, adjust=False).mean().values
+    ema200 = closes_s.ewm(span=200, adjust=False).mean().values
 
     balance      = float(START_BALANCE)
     equity_curve = []
@@ -203,6 +211,27 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
         confidence = float(probs[signal])
 
         if signal == 1 or confidence < conf_min:
+            continue
+
+        # Enforce both confidence >= conf_min and Veil-R mask (vol > 0.75, oi < 0.25) simultaneously
+        is_veil_ok = False
+        is_bull_grind = False
+        
+        vol_thresh = vol_thresh_override if vol_thresh_override is not None else (0.85 if symbol == "SOLUSDT" else 0.75)
+        oi_thresh = oi_thresh_override if oi_thresh_override is not None else (0.15 if symbol == "SOLUSDT" else 0.25)
+        
+        if "vol_percentile_30h" in merged.columns and "oi_delta_percentile_30h" in merged.columns:
+            # Capitulation engine
+            is_veil_ok = (confidence >= conf_min) and (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+            
+            # Slow grinding uptrend engine
+            if signal == 2 and (confidence >= conf_min): # LONG
+                if closes[i] > ema50[i] > ema200[i] and vol_pct_30h[i] < 0.60:
+                    is_bull_grind = True
+        else:
+            is_veil_ok = (confidence >= conf_min) and (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+            
+        if not (is_veil_ok or is_bull_grind):
             continue
 
         # Confidence-tier size multiplier
@@ -235,11 +264,10 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
         # For longs: pay more (1 + slip + spread). For shorts: receive less (1 - slip - spread).
         entry_px = entry_px * (1 + direction * (slippage + SPREAD))
 
-        # Kelly position sizing
-        win_rate = confidence
-        rr       = curr_tp / curr_sl if curr_sl > 0 else float("inf")
-        kelly    = (win_rate * rr - (1 - win_rate)) / rr if rr > 0 else 0.0
-        kelly    = max(0.01, min(kelly, MAX_POSITION_PCT)) * KELLY_FRACTION * size_mult
+        # Position sizing based on KELLY_FRACTION
+        RISK_PER_TRADE = 0.0048 * (KELLY_FRACTION / 0.25)
+        leverage = (RISK_PER_TRADE * size_mult) / curr_sl if curr_sl > 0 else 0.0
+        kelly = leverage
         risk_amt = balance * kelly
 
         # Bar-by-bar exit with intrabar wick check for SL
@@ -247,27 +275,69 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
         hit_tp = hit_sl = False
         funding_cost = 0.0
         exit_h = hold_period
+        
+        original_kelly = kelly
+        banked_pnl = 0.0
+        partial_taken = False
+        exit_reason = "HOLD_EXP"
 
         for h in range(1, hold_period + 1):
-            bar_hi  = highs[i + ENTRY_DELAY + h]
-            bar_lo  = lows[i + ENTRY_DELAY + h]
-            bar_cls = closes[i + ENTRY_DELAY + h]
+            idx = i + ENTRY_DELAY + h
+            bar_hi  = highs[idx]
+            bar_lo  = lows[idx]
+            bar_cls = closes[idx]
+            
+            # Simulated current PnL at close for signal flip check
+            if direction == 1:
+                cls_pnl = (bar_cls - entry_px) / entry_px
+            else:
+                cls_pnl = (entry_px - bar_cls) / entry_px
 
             # Intrabar worst-case: check wick hit SL before TP (conservative)
             if direction == 1:
                 sl_hit_px = entry_px * (1 - curr_sl)
                 tp_hit_px = entry_px * (1 + curr_tp)
+                partial_hit_px = entry_px * (1 + curr_tp * 0.50)
+                
                 if bar_lo <= sl_hit_px:
-                    exit_px = sl_hit_px; hit_sl = True; exit_h = h; break
+                    exit_px = sl_hit_px; hit_sl = True; exit_h = h; exit_reason = "SL"; break
+                
+                # Partial profit lock 50%
+                if not partial_taken and bar_hi >= partial_hit_px:
+                    partial_taken = True
+                    banked_pnl = ((curr_tp * 0.50) - FEE) * (original_kelly * 0.5)
+                    curr_sl = -(FEE * 2)  # breakeven
+                    kelly = original_kelly * 0.5
+                    
                 if bar_hi >= tp_hit_px:
-                    exit_px = tp_hit_px; hit_tp = True; exit_h = h; break
+                    exit_px = tp_hit_px; hit_tp = True; exit_h = h; exit_reason = "TP"; break
             else:
                 sl_hit_px = entry_px * (1 + curr_sl)
                 tp_hit_px = entry_px * (1 - curr_tp)
+                partial_hit_px = entry_px * (1 - curr_tp * 0.50)
+                
                 if bar_hi >= sl_hit_px:
-                    exit_px = sl_hit_px; hit_sl = True; exit_h = h; break
+                    exit_px = sl_hit_px; hit_sl = True; exit_h = h; exit_reason = "SL"; break
+                
+                # Partial profit lock 50%
+                if not partial_taken and bar_lo <= partial_hit_px:
+                    partial_taken = True
+                    banked_pnl = ((curr_tp * 0.50) - FEE) * (original_kelly * 0.5)
+                    curr_sl = -(FEE * 2)  # breakeven
+                    kelly = original_kelly * 0.5
+                    
                 if bar_lo <= tp_hit_px:
-                    exit_px = tp_hit_px; hit_tp = True; exit_h = h; break
+                    exit_px = tp_hit_px; hit_tp = True; exit_h = h; exit_reason = "TP"; break
+            
+            # Signal Flip Check (Meta-King changed mind)
+            confidence_now = max(p_up[idx], p_down[idx])
+            if confidence_now > 0.65:
+                current_dir = 1 if p_up[idx] > p_down[idx] else -1
+                if current_dir != direction and cls_pnl > 0:
+                    exit_px = bar_cls
+                    exit_h = h
+                    exit_reason = "SIGNAL_FLIP"
+                    break
 
         # Strict funding cost: penalize 0.01% every 8 hours (32 candles) regardless of direction
         funding_cost = (exit_h // 32) * 0.0001
@@ -279,7 +349,7 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
         raw_pnl   = direction * (exit_px - entry_px) / entry_px
         # Spread already baked into entry_px; only subtract fee + funding
         net_trade = raw_pnl - FEE - funding_cost           # trade return after all costs
-        pnl       = net_trade * kelly                       # scale by position size fraction
+        pnl       = banked_pnl + (net_trade * kelly)        # sum of banked half + closed half
         balance  *= (1 + pnl)
         balance  = max(balance, 0.01)
         last_trade_bar = i
@@ -300,14 +370,14 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
             "signal":      "long" if direction == 1 else "short",
             "confidence":  round(confidence, 4),
             "size_mult":   round(size_mult, 3),
-            "kelly_frac":  round(kelly, 4),
+            "kelly_frac":  round(original_kelly, 4),
             "entry_px":    round(entry_px, 4),
             "exit_px":     round(exit_px, 4),
             "slippage_pct":round(slippage * 100, 5),
             "funding_cost":round(funding_cost, 6),
             "raw_pnl_pct": round(raw_pnl * 100, 4),
             "net_pnl_pct": round(pnl * 100, 4),
-            "exit_type":   "TP" if hit_tp else ("SL" if hit_sl else "HOLD_EXP"),
+            "exit_type":   exit_reason,
             "sl_applied":  round(curr_sl * 100, 4),
             "tp_applied":  round(curr_tp * 100, 4),
             "balance":     round(balance, 2),
@@ -479,7 +549,7 @@ def plot_dashboard(stats, symbol, interval, save_dir, tp, sl, conf_min, model="k
  
  
 # ── Main ──────────────────────────────────────────────────────────────────────
-def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use_dynamic=False, tp_mult=1.5, sl_mult=2.0):
+def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use_dynamic=False, tp_mult=2.0, sl_mult=1.0, start_date=None, end_date=None, vol_thresh=None, oi_thresh=None):
     if model == "catboost" and conf_min >= 0.55:
         logging.warning(f"⚠️ CatBoost model probabilities are naturally calibrated lower. Overriding confidence threshold from {conf_min:.2f} to 0.40 to ensure trade execution.")
         conf_min = 0.40
@@ -495,8 +565,36 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use
  
     pred_df  = load_predictions(symbol, interval, model)
     price_df = load_prices(symbol, interval)
+
+    if start_date:
+        price_df = price_df.loc[price_df.index >= pd.to_datetime(start_date)]
+    if end_date:
+        price_df = price_df.loc[price_df.index < pd.to_datetime(end_date)]
+
+    # Load and calculate Veil-R metrics
+    metrics_path = f"data/{symbol}/metrics/metrics.parquet"
+    if os.path.exists(metrics_path):
+        metrics_df = pd.read_parquet(metrics_path)
+        if "timestamp" in metrics_df.columns:
+            metrics_df = metrics_df.set_index("timestamp")
+        metrics_df.index = pd.to_datetime(metrics_df.index)
+        
+        # Calculate percentiles
+        price_df["vol_percentile_30h"] = price_df["volume"].rolling(120).rank(pct=True)
+        # Join open interest
+        price_df = price_df.join(metrics_df[["sum_open_interest"]], how="left").ffill()
+        oi = price_df["sum_open_interest"]
+        price_df["oi_delta_percentile_30h"] = oi.pct_change().rolling(120).rank(pct=True)
+        price_df = price_df.drop(columns=["sum_open_interest"])
+        logging.info(f"✅ Added Veil-R metrics for {symbol}")
+    else:
+        logging.warning(f"⚠️ Metrics file not found at {metrics_path}. Veil-R metrics will be filled with defaults.")
+        price_df["vol_percentile_30h"] = 1.0
+        price_df["oi_delta_percentile_30h"] = 0.0
+
     stats    = simulate(price_df, pred_df, tp=tp, sl=sl, conf_min=conf_min,
-                        use_dynamic=use_dynamic, tp_mult=tp_mult, sl_mult=sl_mult)
+                        use_dynamic=use_dynamic, tp_mult=tp_mult, sl_mult=sl_mult, symbol=symbol,
+                        vol_thresh_override=vol_thresh, oi_thresh_override=oi_thresh)
  
     print("\n" + "═" * 64)
     print(f"  🧠 BACKTEST RESULTS: {model} — {symbol} {interval}")
@@ -537,16 +635,19 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use
  
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="🧠 Model Stress Test Backtest Engine")
-    parser.add_argument("--symbols",  nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--symbols",  nargs="+", default=["BTCUSDT", "BNBUSDT", "SOLUSDT", "ETHUSDT","AVAXUSDT","DOGEUSDT"])
     parser.add_argument("--interval", type=str,   default="15m")
     parser.add_argument("--model",    type=str,   default="king_meta", help="Model key to load predictions for")
     parser.add_argument("--tp",       type=float, default=TAKE_PROFIT)
     parser.add_argument("--sl",       type=float, default=STOP_LOSS)
     parser.add_argument("--conf-min", type=float, default=CONFIDENCE_MIN)
     parser.add_argument("--use-dynamic", action="store_true", help="Use dynamic ATR-based TP and SL")
-    parser.add_argument("--tp-mult", type=float, default=1.5, help="ATR multiplier for dynamic TP")
-    parser.add_argument("--sl-mult", type=float, default=2.0, help="ATR multiplier for dynamic SL")
+    parser.add_argument("--tp-mult", type=float, default=2.0, help="ATR multiplier for dynamic TP")
+    parser.add_argument("--sl-mult", type=float, default=1.0, help="ATR multiplier for dynamic SL")
+    parser.add_argument("--start-date", type=str, default=None, help="Start date (YYYY-MM-DD)")
+    parser.add_argument("--end-date", type=str, default=None, help="End date (YYYY-MM-DD)")
     args = parser.parse_args()
     for sym in args.symbols:
         run_king_backtest(sym, args.interval, args.tp, args.sl, args.conf_min, model=args.model,
-                          use_dynamic=args.use_dynamic, tp_mult=args.tp_mult, sl_mult=args.sl_mult)
+                          use_dynamic=args.use_dynamic, tp_mult=args.tp_mult, sl_mult=args.sl_mult,
+                          start_date=args.start_date, end_date=args.end_date)

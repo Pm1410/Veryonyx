@@ -1,7 +1,7 @@
 import os
 import pandas as pd
 import numpy as np
-from backtest.backtest_classification import simulate_classification_backtest
+from backtest.backtest_classification import simulate_classification_trades as simulate_classification_backtest
 from backtest.backtest_tp_sl import simulate_tp_sl
 from backtest.backtest_tp_sl_trailing import simulate_trailing_tp_sl
 

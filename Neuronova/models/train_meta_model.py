@@ -9,6 +9,7 @@ import warnings
 import optuna
 
 import xgboost as xgb
+import lightgbm as lgb
 from sklearn.metrics import classification_report, accuracy_score, confusion_matrix, log_loss, f1_score
 from sklearn.isotonic import IsotonicRegression
 from sklearn.calibration import CalibratedClassifierCV
@@ -27,7 +28,9 @@ logging.basicConfig(level=logging.INFO, format='[%(asctime)s] 👑 %(levelname)s
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 # === Utils ===
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=150):
+    # Enforce minimum 150-bar embargo to handle label autocorrelation
+    embargo = max(embargo, 150)
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -60,19 +63,35 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
     base_dir = f"data/processed/{symbol}/{interval}/soft_preds"
     logging.info(f"Scanning {base_dir} for subordinate 'minister' predictions...")
     
-    # 1. Dynamically load all model predictions
-    all_files = glob.glob(f"{base_dir}/*.csv") + glob.glob(f"{base_dir}/*.parquet")
-    all_files = [f for f in all_files if "king" not in f.lower() and "rl_agent" not in f.lower()]
+    required_models = [
+        "catboost_oof.parquet",
+        "lgbm_ensemble_oof.parquet",
+        "xgb_ensemble_oof.parquet",
+        "node_ensemble_oof.parquet",
+        "lstm_ssl_ensemble_oof.parquet",
+        "tft_ensemble_oof.parquet",
+        "tcn_ssl_ensemble_oof.parquet",
+        "transformer_ssl_adv_oof.parquet",
+        "augmentedode_transformer_oof.parquet",
+        "regime_hmm_oof.parquet",
+        "darwin_0_oof.parquet",
+        "dreamer_oof.parquet",
+        "ngboost_ensemble_oof.parquet",
+        "tabnet_ensemble_oof.parquet",
+    ]
     
-    # Deduplicate: prefer parquet over csv if both exist
-    file_map = {}
-    for f in all_files:
-        model_name = os.path.basename(f).split(".")[0].replace("_oof", "")
-        if model_name not in file_map or f.endswith(".parquet"):
-            file_map[model_name] = f
-    
-    files = list(file_map.values())
-    
+    files = []
+    missing = []
+    for f in required_models:
+        path = os.path.join(base_dir, f)
+        if os.path.exists(path):
+            files.append(path)
+        else:
+            missing.append(f)
+            
+    if missing:
+        logging.warning(f"⚠️ Missing {len(missing)} required subordinate models: {', '.join(missing)}")
+        
     if not files:
         raise FileNotFoundError("❌ No subordinate model predictions found to form the King.")
         
@@ -97,7 +116,6 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
                 df = df[~df.index.isna()].sort_index()
             df = df[~df.index.duplicated(keep='first')]
         else:
-            # Try to find timestamp in columns
             rename_candidates = ["index", "Unnamed: 0", ""]
             found = False
             for cand in rename_candidates:
@@ -109,7 +127,6 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
                     found = True
                     break
             if not found:
-                # Try the first column if it looks like a date
                 first_col = df.columns[0]
                 try:
                     pd.to_datetime(df[first_col].head(5))
@@ -121,15 +138,12 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
                     logging.warning(f"⚠️ Could not find timestamp for {name}, skipping.")
                     continue
              
-        # Drop string model column if present
         if "model" in df.columns:
             df = df.drop(columns=["model"])
             
-        # Identify string/categorical columns vs numeric columns
         cat_cols = []
         for col in df.columns:
             if df[col].dtype == object or isinstance(df[col].dtype, pd.CategoricalDtype):
-                # Try to convert to numeric first
                 try:
                     df[col] = pd.to_numeric(df[col])
                 except:
@@ -137,18 +151,15 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
             else:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         
-        # One-hot encode categorical columns if any exist
         if cat_cols:
             df = pd.get_dummies(df, columns=cat_cols, dummy_na=False, dtype=float)
             
-        # Rename columns to avoid collision
         df.columns = [f"{name}_{col}" for col in df.columns]
         dfs.append(df)
         
     logging.info(f"Found {len(model_names)} Subordinates: {', '.join(model_names)}")
-    X_preds = pd.concat(dfs, axis=1) # Outer join across time indices
+    X_preds = pd.concat(dfs, axis=1, join="inner")
     
-    # Convert all boolean and object columns in X_preds to float numeric
     for col in X_preds.columns:
         if X_preds[col].dtype == object or X_preds[col].dtype == bool:
             X_preds[col] = pd.to_numeric(X_preds[col], errors="coerce")
@@ -169,19 +180,27 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
     y_raw = df_raw["target"]
     drop_cols = [
         "target", "target_3class", "target_binary", "future_return",
-        # ── Future-looking barrier metadata (NEVER use as features) ──
         "tp_price", "sl_price", "tp_hit", "sl_hit",
         "hit_both", "target_hit", "stop_hit",
         "tp_return", "sl_return", "ehp",
-        # ── Other non-feature columns ──
         "reward", "pnl", "meta_action", "tp", "sl", "conf_score",
     ]
     
-    # ── EXPLICIT TREND ALIGNMENT FEATURES ──
+    # ── Derived trend alignment features ──────────────────────────────────────
     if "close_1h" in df_raw.columns and "ema_50_1h" in df_raw.columns:
-        df_raw["trend_1h_bullish"] = (df_raw["close_1h"] > df_raw["ema_50_1h"]).astype(int)
+        df_raw["trend_1h_bullish"] = (df_raw["close_1h"] > df_raw["ema_50_1h"]).astype(float)
     if "close_4h" in df_raw.columns and "ema_50_4h" in df_raw.columns:
-        df_raw["trend_4h_bullish"] = (df_raw["close_4h"] > df_raw["ema_50_4h"]).astype(int)
+        df_raw["trend_4h_bullish"] = (df_raw["close_4h"] > df_raw["ema_50_4h"]).astype(float)
+    if "close_1d" in df_raw.columns and "ema_50_1d" in df_raw.columns:
+        df_raw["trend_1d_bullish"] = (df_raw["close_1d"] > df_raw["ema_50_1d"]).astype(float)
+    # MTF alignment: all three timeframes agree
+    if all(c in df_raw.columns for c in ["trend_1h_bullish", "trend_4h_bullish"]):
+        df_raw["trend_aligned_bull"] = (df_raw["trend_1h_bullish"] + df_raw.get("trend_4h_bullish", 0)).clip(0, 1)
+        df_raw["trend_aligned_bear"] = (2 - df_raw["trend_1h_bullish"] - df_raw.get("trend_4h_bullish", 0)).clip(0, 1)
+    # Volatility regime
+    if "atr_14" in df_raw.columns:
+        df_raw["atr_pct"] = df_raw["atr_14"] / df_raw["close"].replace(0, np.nan)
+        df_raw["high_vol_regime"] = (df_raw["atr_pct"] > df_raw["atr_pct"].rolling(100).quantile(0.7)).astype(float)
         
     X_features = df_raw.drop(columns=[c for c in drop_cols if c in df_raw.columns], errors="ignore")
     
@@ -189,22 +208,100 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
         logging.info("🧹 PURE ENSEMBLE MODE: Stripping all raw features, keeping only subordinate predictions.")
         X_features = pd.DataFrame(index=X_features.index)
         
-    # No leakage purge needed – retain all prediction columns from sub-models
-    
-    # Inner join on core raw data since we *must* have features and targets for training
     df_core = X_features.join(y_raw, how="inner")
-    
-    # Left join predictions so models that aborted/gated output explicitly generate NaNs
-    df_final = df_core.join(X_preds, how="left")
-    
+    df_final = df_core.join(X_preds, how="inner")
     df_final = df_final[df_final["target"].isin([0, 1, 2])]
     df_final = df_final.sort_index()
     
     X = df_final.drop(columns=["target"])
+    
+    latent_cols = [c for c in X.columns if "latent" in c]
+    if latent_cols:
+        X = X.drop(columns=latent_cols)
+        
     y = df_final["target"].astype(int)
+
+    # ── Add AUTOREGRESSIVE LAG FEATURES ───────────────────────────────────────
+    # The label autocorrelation is 0.673 — submodel predictions from PREVIOUS bars
+    # carry substantial predictive power for the CURRENT bar's label.
+    pred_prob_cols = [c for c in X.columns if any(s in c for s in ['_prob_down', '_prob_up', '_prob_neutral', '_pu', '_pd', '_pn'])]
     
+    # Core ensemble predictions only (not all 300 columns)
+    core_model_cols = [c for c in X.columns if any(
+        m in c for m in ['lgbm_ensemble', 'xgb_ensemble', 'catboost', 'node_ensemble', 
+                         'darwin_0', 'tcn_ssl_ensemble', 
+                         'lstm_ssl_ensemble', 'transformer_ssl_adv']
+    ) and any(s in c for s in ['prob_down', 'prob_up', 'prob_neutral'])]
+    
+    if len(core_model_cols) > 0:
+        # Consensus prediction (mean across models)
+        prob_down_cols = [c for c in core_model_cols if 'prob_down' in c]
+        prob_up_cols = [c for c in core_model_cols if 'prob_up' in c]
+        prob_neut_cols = [c for c in core_model_cols if 'prob_neutral' in c]
+        
+        if prob_down_cols:
+            X["consensus_prob_down"] = X[prob_down_cols].mean(axis=1)
+        if prob_up_cols:
+            X["consensus_prob_up"] = X[prob_up_cols].mean(axis=1)
+        if prob_neut_cols:
+            X["consensus_prob_neut"] = X[prob_neut_cols].mean(axis=1)
+        
+        # Predicted label from consensus
+        if all(c in X.columns for c in ["consensus_prob_down", "consensus_prob_neut", "consensus_prob_up"]):
+            X["consensus_pred"] = np.argmax(X[["consensus_prob_down", "consensus_prob_neut", "consensus_prob_up"]].fillna(1/3).values, axis=1)
+            X["consensus_confidence"] = X[["consensus_prob_down", "consensus_prob_neut", "consensus_prob_up"]].fillna(1/3).max(axis=1)
+        
+        # Lag features: previous 1, 2, 4, 8, 16 bars' consensus predictions
+        # These directly exploit the 0.673 label autocorrelation
+        lag_source_cols = [c for c in ["consensus_prob_down", "consensus_prob_up", "consensus_prob_neut", "consensus_pred", "consensus_confidence"] if c in X.columns]
+        for lag in [1, 2, 4, 8, 16]:
+            for col in lag_source_cols:
+                X[f"{col}_lag{lag}"] = X[col].shift(lag)
+        
+        # Rolling agreement: how many consecutive bars do models agree?
+        if "consensus_pred" in X.columns:
+            for window in [4, 8, 16]:
+                X[f"consensus_agreement_{window}b"] = (
+                    X["consensus_pred"].shift(1).rolling(window).apply(
+                        lambda x: (x == x[-1]).mean() if len(x) > 0 else 0.5
+                    )
+                )
+        
+        # Model disagreement (entropy-like measure)
+        if prob_down_cols and prob_up_cols:
+            X["model_disagreement"] = X[prob_up_cols].std(axis=1) + X[prob_down_cols].std(axis=1)
+        
+        logging.info(f"✅ Added autoregressive lag features. Total feature count: {X.shape[1]}")
+    
+    # Fill NaNs from lag operations with 0 (neutral/unknown prior)
+    X = X.fillna(0)
+
+    # ── Confidence Margin Gate ─────────────────────────────────────────────────
+    # Hedge fund abstention logic: each bar gets a binary signal indicating
+    # whether the submodel ensemble is 'decisive' enough to pass to King.
+    # Decisiveness = max_prob > 0.52 AND margin between top-2 classes > 0.08
+    # This is cleaner than relying on neutral class recall for abstention.
+    prob_up_cols   = [c for c in X.columns if c.endswith('_prob_up')]
+    prob_dn_cols   = [c for c in X.columns if c.endswith('_prob_down')]
+    prob_neu_cols  = [c for c in X.columns if c.endswith('_prob_neutral')]
+    if prob_up_cols and prob_dn_cols and prob_neu_cols:
+        # Mean probability across all submodels per direction
+        mean_up  = X[prob_up_cols].mean(axis=1)
+        mean_dn  = X[prob_dn_cols].mean(axis=1)
+        mean_neu = X[prob_neu_cols].mean(axis=1)
+        prob_stack = pd.concat([mean_dn, mean_neu, mean_up], axis=1)
+        prob_stack.columns = ['p_dn', 'p_neu', 'p_up']
+        max_prob = prob_stack.max(axis=1)
+        # Margin: difference between top and 2nd-highest probability
+        sorted_probs = np.sort(prob_stack.values, axis=1)
+        margin = sorted_probs[:, -1] - sorted_probs[:, -2]
+        X['gate_max_prob']     = max_prob
+        X['gate_margin']       = margin
+        X['gated_signal']      = ((max_prob > 0.52) & (margin > 0.08)).astype(float)
+        logging.info(f"✅ Added confidence margin gate. Decisive bars: {X['gated_signal'].mean():.1%}")
+
     logging.info(f"Assembled Royal Data Matrix: {X.shape[0]} timestamps, {X.shape[1]} features.")
-    
+
     return X, y, df_final.index
 # === Training Logic ===
 def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, pure_ensemble=False):
@@ -214,7 +311,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         feat_time = os.path.getmtime(features_parquet)
         base_dir = f"data/processed/{symbol}/{interval}/soft_preds"
         sub_files = glob.glob(f"{base_dir}/*.parquet")
-        sub_files = [f for f in sub_files if "king" not in f.lower() and "rl_agent" not in f.lower()]
+        sub_files = [f for f in sub_files if "king" not in f.lower()]
         for f in sub_files:
             if os.path.getmtime(f) < feat_time:
                 logging.warning(f"⚠️ Warning: Subordinate OOF file {f} is older than features parquet {features_parquet}!")
@@ -238,8 +335,10 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
     X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
     X_calib, y_calib = X.iloc[val_end:], y.iloc[val_end:]
 
-    # Compute global balanced weights for train split
-    sample_weights = compute_sample_weight("balanced", y_train)
+    from sklearn.utils.class_weight import compute_sample_weight
+    class_weights = {0: 1.0, 1: 2.0, 2: 1.0}  # boost Long slightly
+    sample_weights = compute_sample_weight(class_weight=class_weights, y=y_train)
+
 
     # --- HPO subsample for speed (50k rows max, stratified by time) ---
     HPO_ROWS = 50_000
@@ -247,70 +346,77 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         hpo_idx = np.linspace(0, len(X_train) - 1, HPO_ROWS, dtype=int)
         X_hpo = X_train.iloc[hpo_idx].reset_index(drop=True)
         y_hpo = y_train.iloc[hpo_idx].reset_index(drop=True)
-        sw_hpo = compute_sample_weight("balanced", y_hpo)
+        sw_hpo = compute_sample_weight(class_weight=class_weights, y=y_hpo)
     else:
         X_hpo, y_hpo, sw_hpo = X_train, y_train, sample_weights
 
     # Optuna Objective
     def objective(trial):
         params = {
-            "objective": "multi:softprob",
-            "eval_metric": "mlogloss",
+            "objective": "multiclass",
             "num_class": 3,
-            "tree_method": "hist",
-            "device": "cuda",
-            "early_stopping_rounds": 30,
-            "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.15, log=True),
-            "max_depth": trial.suggest_int("max_depth", 2, 12),
-            "min_child_weight": trial.suggest_int("min_child_weight", 1, 15),
-            "subsample": trial.suggest_float("subsample", 0.4, 1.0),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 1.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 15.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 15.0, log=True),
-            "gamma": trial.suggest_float("gamma", 0.0, 5.0),
-            "n_estimators": trial.suggest_int("n_estimators", 150, 400)
+            "metric": "multi_logloss",
+            "boosting_type": "gbdt",
+            "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.05, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 15, 255),
+            "max_depth": trial.suggest_int("max_depth", 3, 12),
+            "min_child_samples": trial.suggest_int("min_child_samples", 10, 500),
+            "subsample": trial.suggest_float("subsample", 0.4, 0.9),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 0.8),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 50.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 50.0, log=True),
+            "n_estimators": trial.suggest_int("n_estimators", 200, 1500),
+            "verbose": -1,
+            "n_jobs": -1
         }
 
         # Fast 2-fold tuning on training subsample
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=150)
         scores = []
-        
+
         for tr_idx, va_idx in splits:
             X_tr, y_tr = X_hpo.iloc[tr_idx], y_hpo.iloc[tr_idx]
             X_va, y_va = X_hpo.iloc[va_idx], y_hpo.iloc[va_idx]
             sw_tr = sw_hpo[tr_idx]
-            
-            model = xgb.XGBClassifier(**params)
+
+            model = lgb.LGBMClassifier(**params)
             model.fit(
-                X_tr, y_tr, 
+                X_tr, y_tr,
                 sample_weight=sw_tr,
-                eval_set=[(X_va, y_va)], 
-                verbose=False
+                eval_set=[(X_va, y_va)],
+                callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)]
             )
-            
-            preds = model.predict_proba(X_va)
-            scores.append(log_loss(y_va, preds, labels=[0, 1, 2]))
-            
+
+            proba = model.predict_proba(X_va)
+            preds_cls = np.argmax(proba, axis=1)
+            ll = log_loss(y_va, proba, labels=[0, 1, 2])
+            # Neutral F1 penalty: King should aggregate uncertainty into abstention
+            # signals. Target King neutral recall 0.35-0.45 with precision >0.55.
+            # Weight 0.3 (stronger than submodels because King owns abstention).
+            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
+            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
+            scores.append(ll - 0.3 * neutral_f1_val)
+
         return np.mean(scores)
 
     logging.info(f"Starting the King's Architecture Search ({n_trials} trials)...")
-    study = optuna.create_study(direction="minimize")
-    study.optimize(objective, n_trials=n_trials)
+    study = optuna.create_study(direction="minimize")  # minimise: logloss - 0.3*neutral_f1
+    study.optimize(objective, n_trials=40)
     
     best_params = study.best_params
     best_params.update({
-        "objective": "multi:softprob",
-        "eval_metric": "mlogloss",
+        "objective": "multiclass",
         "num_class": 3,
-        "tree_method": "hist",
-        "device": "cuda",
-        "early_stopping_rounds": 50
+        "metric": "multi_logloss",
+        "boosting_type": "gbdt",
+        "verbose": -1,
+        "n_jobs": -1
     })
     
     logging.info(f"🏆 The King has finalized its mental architecture:\n{best_params}")
 
     # Full Purged OOF Ensembling on X_train
-    splits = get_purged_cv_splits(len(X_train), n_splits=n_splits, embargo=20)
+    splits = get_purged_cv_splits(len(X_train), n_splits=n_splits, embargo=150)
     
     out_dir = f"models/trained/Assets/{symbol}/{interval}/Meta King/meta_king"
     os.makedirs(out_dir, exist_ok=True)
@@ -329,12 +435,12 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         sw_tr = sample_weights[tr_idx]
         
         best_params["random_state"] = 42 + fold
-        model = xgb.XGBClassifier(**best_params)
+        model = lgb.LGBMClassifier(**best_params)
         model.fit(
             X_tr, y_tr,
             sample_weight=sw_tr,
             eval_set=[(X_va, y_va)],
-            verbose=False
+            callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)]
         )
         
         # OOF prediction for training fold
@@ -342,19 +448,15 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         oof_probs[va_idx] = probs_va
         models.append(model)
         
-        # Save uncalibrated model
-        model.save_model(f"{out_dir}/king_fold_{fold}_uncalibrated.json")
-        
         # Predict on validation split using this fold model
         probs_val = model.predict_proba(X_val)
         val_preds_list.append(probs_val)
         
-        # No calibration wrapper, save the raw XGBoost model directly
-        joblib.dump(model, f"{out_dir}/king_fold_{fold}.pkl")
-        
         # Predict on calibration split using the raw model
         probs_calib = model.predict_proba(X_calib)
         calib_preds_list.append(probs_calib)
+        
+        joblib.dump(model, f"{out_dir}/king_fold_{fold}.pkl")
 
     # Average predictions on validation and calibration
     oof_probs[train_end:val_end] = np.mean(val_preds_list, axis=0)
@@ -412,7 +514,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT","DOGEUSDT", "ETHUSDT","AVAXUSDT","BNBUSDT","SOLUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)

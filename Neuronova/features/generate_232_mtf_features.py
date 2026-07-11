@@ -51,20 +51,11 @@ def generate_232_features_for_symbol(symbol: str, base_timeframe: str = "15m", r
     df_base.dropna(inplace=True)
     df_base.reset_index(drop=True, inplace=True)
 
-    # === [3] Trim or pad to exactly 232 features ===
+    # === [3] Finalize features (No artificial padding) ===
     final_df = df_base.copy()
     final_df = final_df.sort_values("timestamp")
     all_features = [col for col in final_df.columns if col != "timestamp"]
-
-    if len(all_features) > 232:
-        selected = all_features[:232]
-    elif len(all_features) < 232:
-        pad_cols = [f"pad_{i}" for i in range(232 - len(all_features))]
-        for pad in pad_cols:
-            final_df[pad] = 0
-        selected = all_features + pad_cols
-    else:
-        selected = all_features
+    selected = all_features
 
     final_df = final_df[["timestamp"] + selected]
 

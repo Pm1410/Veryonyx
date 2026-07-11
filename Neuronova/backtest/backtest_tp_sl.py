@@ -31,8 +31,8 @@ def max_drawdown(equity):
         dd.append((peak - val) / peak)
     return max(dd)
 
-# === TRAILING BACKTEST ===
-def simulate_trailing_tp_sl(price_df, pred_df):
+# === FIXED TP/SL BACKTEST ===
+def simulate_tp_sl(price_df, pred_df):
     balance = 1000
     equity_curve, trades, signals = [], [], []
 
@@ -43,22 +43,13 @@ def simulate_trailing_tp_sl(price_df, pred_df):
 
         tp_price = entry_price * (1 + tp_pct)
         sl_price = entry_price * (1 - sl_pct)
-        max_price = entry_price
-        min_price = entry_price
 
         hit = "timeout"
         exit_price = price_df.iloc[i + MAX_HOLD_BARS]["close"]
 
         for j in range(1, MAX_HOLD_BARS + 1):
             row = price_df.iloc[i + j]
-            high, low, close = row["high"], row["low"], row["close"]
-
-            # Trailing logic update every TRAIL_STEP bars
-            if j % TRAIL_STEP == 0:
-                max_price = max(max_price, high)
-                min_price = min(min_price, low)
-                tp_price = max(tp_price, max_price * 0.999)  # trail TP up
-                sl_price = max(sl_price, max_price * 0.995)  # trail SL up (for long)
+            high, low = row["high"], row["low"]
 
             # Check SL first
             if low <= sl_price:
@@ -97,9 +88,9 @@ if __name__ == "__main__":
     prices = load_price_data(symbol, interval)
     prices = prices.iloc[-len(preds):].reset_index(drop=True)
 
-    result = simulate_trailing_tp_sl(prices, preds)
+    result = simulate_tp_sl(prices, preds)
 
-    print("\n📊 Trailing TP/SL Backtest Summary")
+    print("\n📊 Fixed TP/SL Backtest Summary")
     print(f"Final Balance: ${result['final_balance']:.2f}")
     print(f"Total Return: {result['return_pct']:.2f}%")
     print(f"Winrate: {result['winrate']*100:.2f}%")
@@ -111,10 +102,10 @@ if __name__ == "__main__":
         "signal": result["signals"],
         "pnl": result["trades"]
     }).to_csv(SAVE_PNL_PATH, index=False)
-    print(f"\n✅ Trailing PnL saved to {SAVE_PNL_PATH}")
+    print(f"\n✅ Fixed PnL saved to {SAVE_PNL_PATH}")
 
-    plt.plot(result["balance_curve"], label="Equity (Trailing)")
-    plt.title(f"TP/SL Trailing Backtest: {symbol} | {interval}")
+    plt.plot(result["balance_curve"], label="Equity (Fixed)")
+    plt.title(f"TP/SL Fixed Backtest: {symbol} | {interval}")
     plt.xlabel("Trades")
     plt.ylabel("Balance")
     plt.grid()

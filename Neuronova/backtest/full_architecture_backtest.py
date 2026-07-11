@@ -20,13 +20,13 @@ def kelly_position_size(confidence, rr, capital, max_kelly):
     kelly = (p_win * rr - p_loss) / rr
     return capital * min(max(kelly, 0.05), max_kelly)
 
-def run_full_backtest(symbol="BTCUSDT", interval="15m"):
+def run_full_backtest(symbol="BTCUSDT", interval="15m", hardcoded_tpsl=False):
     print(f"🚀 Starting Full Architecture Backtest for {symbol} ({interval})...")
     capital = 10000.0
     FEE = 0.0002
     if symbol == "SOLUSDT":
-        REGIME_THRESHOLDS = {0: 0.72, 1: 0.72, 2: 0.72}
-        min_rr = 2.5
+        REGIME_THRESHOLDS = {0: 0.62, 1: 0.62, 2: 0.62}
+        min_rr = 2.0
     else:
         REGIME_THRESHOLDS = {0: 0.72, 1: 0.65, 2: 0.72}
         min_rr = 2.0
@@ -38,12 +38,18 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
         print(f"Failed to load and merge data: {e}. Cannot run backtest.")
         return
         
-    # 2. Load the trained Meta-King (calibrated, fold 0 as proxy for ensemble here)
-    meta_king_path = os.path.join(PROJECT_ROOT, f"Neuronova/models/trained/Assets/{symbol}/{interval}/Meta King/meta_king/king_fold_0.pkl")
-    if not os.path.exists(meta_king_path):
-        print(f"Meta King model not found at {meta_king_path}.")
+    # 2. Load all trained Meta-King folds for ensemble averaging
+    king_base = os.path.join(PROJECT_ROOT, f"Neuronova/models/trained/Assets/{symbol}/{interval}/Meta King/meta_king")
+    fold_models = []
+    for fold in range(4):
+        path = os.path.join(king_base, f"king_fold_{fold}.pkl")
+        if os.path.exists(path):
+            fold_models.append(joblib.load(path))
+            
+    if not fold_models:
+        print(f"No Meta King models found in {king_base}.")
         return
-    meta_king = joblib.load(meta_king_path)
+    print(f"Loaded {len(fold_models)} King fold(s) for ensemble.")
     
     # Backtest only on the held-out 10% slice
     backtest_start = int(len(X) * 0.90)
@@ -57,9 +63,11 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
     # Generate Meta-King predictions in bulk for speed
     print("Generating Meta-King predictions...")
     try:
-        expected_cols = meta_king.feature_names_in_ if hasattr(meta_king, "feature_names_in_") else X_bt.columns
+        expected_cols = fold_models[0].feature_names_in_ if hasattr(fold_models[0], "feature_names_in_") else X_bt.columns
         X_bt_filtered = X_bt[expected_cols]
-        probs_all = meta_king.predict_proba(X_bt_filtered)
+        
+        # Average predictions across all folds
+        probs_all = np.mean([m.predict_proba(X_bt_filtered) for m in fold_models], axis=0)
         raw_probs = probs_all
     except Exception as e:
         print(f"Error predicting with Meta King: {e}")
@@ -70,7 +78,15 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
         ts = timestamps_bt[i] if i < len(timestamps_bt) else row.name
         regime = int(row.get("latent_regime", 1))
         transition_prob = float(row.get("regime_transition_prob", 0.0))
-        atr = float(row.get("atr_14_15m", row.get("current_atr", 0.01)))
+        # Try different possible ATR column names or keys
+        atr_val = row.get("atr_14")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = row.get("atr_14_15m")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = row.get("current_atr")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = 0.01
+        atr = float(atr_val)
         price = float(row.get("close", 1.0))
         
         # Step 2: Meta-King final signal
@@ -117,7 +133,17 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
             
             # TP/SL from ATR + structure
             direction = 1 if prob_up > prob_down else -1
-            tp, sl, rr = compute_tpsl(row, direction=direction, price=price)
+            if hardcoded_tpsl:
+                if symbol == "SOLUSDT":
+                    tp, sl, rr = 0.025, 0.005, 5.0
+                elif symbol == "ETHUSDT":
+                    tp, sl, rr = 0.020, 0.005, 4.0
+                elif symbol == "BTCUSDT":
+                    tp, sl, rr = 0.020, 0.005, 4.0
+                else:
+                    tp, sl, rr = compute_tpsl(row, direction=direction, price=price, symbol=symbol, interval=interval)
+            else:
+                tp, sl, rr = compute_tpsl(row, direction=direction, price=price, symbol=symbol, interval=interval)
             
             # Signal Stacking (HTF Trend Filter)
             close_1h = float(row.get("close_1h", price))
@@ -141,7 +167,7 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
                     "hours_in_trade":   0,
                 }
                 
-                trailing_exit = TrailingExitManager(tp=tp, sl=sl)
+                trailing_exit = TrailingExitManager(tp=tp, sl=sl, symbol=symbol, interval=interval)
         
         # Update hours in trade
         if position is not None:
@@ -162,8 +188,15 @@ def run_full_backtest(symbol="BTCUSDT", interval="15m"):
         sample_row = X_bt.iloc[100]
         tp, sl, rr = compute_tpsl(sample_row, direction=1, price=float(sample_row.get("close", 1.0)))
         print(f"\n=== SAMPLE TP/SL ===")
-        print(f"TP: {tp:.4f} | SL: {sl:.4f} | R:R: {rr:.2f}")
-        print(f"ATR: {float(sample_row.get('atr_14_15m', sample_row.get('current_atr', 0))):.4f}")
+        # Try different possible ATR column names or keys
+        atr_val = sample_row.get("atr_14")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = sample_row.get("atr_14_15m")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = sample_row.get("current_atr")
+        if atr_val is None or pd.isna(atr_val):
+            atr_val = 0.0
+        print(f"ATR: {float(atr_val):.4f}")
     
     if len(trades) > 0:
         return analyze_trades(trades)
@@ -309,9 +342,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run Full Architecture Backtest")
     parser.add_argument("--symbol", type=str, default="BTCUSDT", help="Trading symbol (e.g. BTCUSDT, ETHUSDT, SOLUSDT)")
     parser.add_argument("--interval", type=str, default="15m", help="Candle interval (e.g. 15m)")
+    parser.add_argument("--hardcoded_tpsl", action="store_true", help="Use hardcoded tight TPSL")
     args = parser.parse_args()
 
-    result_df = run_full_backtest(args.symbol, args.interval)
+    result_df = run_full_backtest(args.symbol, args.interval, args.hardcoded_tpsl)
     if result_df is not None:
         build_expected_pnl_table(result_df, symbol=args.symbol)
 

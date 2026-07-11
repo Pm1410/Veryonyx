@@ -9,7 +9,7 @@ from sklearn.feature_selection import VarianceThreshold
 from ngboost import NGBClassifier
 from ngboost.distns import k_categorical
 from ngboost.scores import LogScore
-from xgboost import XGBRegressor
+from sklearn.tree import DecisionTreeRegressor
 import numpy.linalg as la
 import warnings
 import optuna
@@ -89,12 +89,16 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         
+        
     # Standard format enforcing the 3 classes without flattening them
     df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
     df.set_index("timestamp", inplace=True)
     df = df.sort_index()
     
     y = df["target"].astype(int).values
+    dist = pd.Series(y).value_counts(normalize=True).sort_index()
+    logging.info(f"Label distribution (0=DOWN, 1=NEUTRAL, 2=UP):\n{dist.to_string()}")
+
     
     drop_cols = [
         "target", "target_3class", "target_binary", "future_return",
@@ -128,10 +132,6 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
 
     logging.info(f"Assembled data matrix: {X.shape}")
 
-    # Compute sample weights for class imbalance (class 2 is severely underrepresented)
-    from sklearn.utils.class_weight import compute_sample_weight
-    global_sample_weights = compute_sample_weight("balanced", y)
-
     # === OPTUNA ARCHITECTURE TUNING ===
     HPO_MAX_SAMPLES = 25000
     if len(X) > HPO_MAX_SAMPLES:
@@ -149,12 +149,12 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
         xgb_colsample = trial.suggest_float("xgb_colsample", 0.3, 1.0)
         
         # NGBoost Native wrapper hyper-params
-        ngb_lr = trial.suggest_float("ngb_lr", 0.005, 0.1, log=True)
-        ngb_estimators = trial.suggest_int("ngb_estimators", 100, 300)
+        ngb_lr = trial.suggest_float("ngb_lr", 0.005, 0.05, log=True)
+        ngb_estimators = trial.suggest_int("ngb_estimators", 200, 800)
         ngb_minibatch = trial.suggest_float("ngb_minibatch", 0.5, 1.0)
 
         # Fast tuning explicitly isolated with an embargo
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=1, embargo=20)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
         cv_scores = []
         
         for tr_idx, va_idx in splits:
@@ -167,21 +167,16 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
                     X_tr = np.vstack([X_tr, X_tr[0:1]])
                     y_tr = np.append(y_tr, c)
                     
-            sw_tr = compute_sample_weight("balanced", y_tr)
-            
-            base_model = XGBRegressor(
+            # Hedge fund calibration: 2.0 is selective, preserves directional recall
+            class_weights = {0: 1.0, 1: 2.0, 2: 1.0}
+            sw_tr = np.array([class_weights[c] for c in y_tr])
+
+            base_model = DecisionTreeRegressor(
                 max_depth=xgb_depth,
-                learning_rate=xgb_lr,
-                n_estimators=xgb_estimators,
-                colsample_bytree=xgb_colsample,
-                n_jobs=-1,
-                verbosity=0,
-                random_state=42,
-                objective='reg:squarederror',
-                tree_method='hist',
-                device='cuda'
+                criterion='friedman_mse',
+                random_state=42
             )
-            
+
             model = NGBClassifier(
                 Dist=k_categorical(3),
                 Score=LogScore,
@@ -193,10 +188,15 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
                 verbose=False,
                 random_state=42
             )
-            
+
             model.fit(X_tr, y_tr, X_val=X_va, Y_val=y_va, early_stopping_rounds=8, sample_weight=sw_tr)
-            preds = model.predict_proba(X_va)
-            cv_scores.append(log_loss(y_va, preds, labels=[0, 1, 2]))
+            proba = model.predict_proba(X_va)
+            preds_cls = np.argmax(proba, axis=1)
+            ll = log_loss(y_va, proba, labels=[0, 1, 2])
+            # Neutral F1 bonus to drive precision-recall balance on neutral class
+            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
+            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
+            cv_scores.append(ll - 0.2 * neutral_f1_val)
             
         return np.mean(cv_scores)
 
@@ -214,10 +214,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
     os.makedirs(models_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X), 3))
-    valid_eval_indices = []
-
     for fold, (tr_idx, va_idx) in enumerate(splits):
-        valid_eval_indices.extend(va_idx)
         X_tr, y_tr = X[tr_idx], y[tr_idx]
         X_va, y_va = X[va_idx], y[va_idx]
         
@@ -227,17 +224,10 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
                 X_tr = np.vstack([X_tr, X_tr[0:1]])
                 y_tr = np.append(y_tr, c)
         
-        base_model = XGBRegressor(
+        base_model = DecisionTreeRegressor(
             max_depth=best_params["xgb_depth"],
-            learning_rate=best_params["xgb_lr"],
-            n_estimators=best_params["xgb_estimators"],
-            colsample_bytree=best_params["xgb_colsample"],
-            n_jobs=-1,
-            verbosity=0,
-            random_state=42 + fold, # Enforce ensemble variability
-            objective='reg:squarederror',
-            tree_method='hist',
-            device='cuda'
+            criterion='friedman_mse',
+            random_state=42 + fold
         )
         
         model = NGBClassifier(
@@ -253,7 +243,9 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
         )
 
         logging.info(f"Training Deep Natural Gradient Fold {fold+1}/{n_splits}...")
-        sw_tr = compute_sample_weight("balanced", y_tr)
+        # Hedge fund calibration: 2.0, not 2.5
+        class_weights = {0: 1.0, 1: 2.0, 2: 1.0}
+        sw_tr = np.array([class_weights[c] for c in y_tr])
         model.fit(X_tr, y_tr, X_val=X_va, Y_val=y_va, early_stopping_rounds=12, sample_weight=sw_tr)
         
         probs = model.predict_proba(X_va)
@@ -265,7 +257,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
     logging.info(f"✅ Multi-Class NGBoost Ensemble Models exported safely to {models_dir}")
 
     # === ENSEMBLE EVALUATION ===
-    eval_idx_all = np.concatenate(valid_eval_indices) if len(splits)==1 else np.concatenate([idx for _, idx in splits])
+    eval_idx_all = np.sort(np.unique(np.concatenate([va_idx for _, va_idx in splits])))
     y_true_eval = y[eval_idx_all]
     probs_eval = oof_probs[eval_idx_all]
     preds_eval = np.argmax(probs_eval, axis=1)
@@ -277,9 +269,10 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
     logging.info(f"\n{classification_report(y_true_eval, preds_eval, zero_division=0)}")
 
     # === SAVE OOF SOFT PRED FILE ===
-    df_preds = pd.DataFrame(oof_probs, columns=["prob_down", "prob_neutral", "prob_up"])
-    df_preds["timestamp"] = timestamps
-    df_preds = df_preds.iloc[eval_idx_all].reset_index(drop=True)
+    df_preds = pd.DataFrame(oof_probs[eval_idx_all], columns=["prob_down", "prob_neutral", "prob_up"])
+    df_preds["timestamp"] = timestamps[eval_idx_all]
+    df_preds.sort_values("timestamp", inplace=True)
+    df_preds.reset_index(drop=True, inplace=True)
     df_preds["model"] = "ngboost_ensemble"
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
@@ -292,7 +285,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)

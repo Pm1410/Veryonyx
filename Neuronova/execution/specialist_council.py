@@ -199,8 +199,6 @@ class SpecialistCouncil:
         # live .pt weights, we add them as placeholders so the pipeline imputes neutral probabilities
         # for them, preventing missing-column errors in Meta-King.
         self.models["darwin_0"] = (None, None)
-        self.models["darwin_1"] = (None, None)
-        self.models["darwin_2"] = (None, None)
         self.models["rl_agent"] = (None, None)
 
         # Add regime_hmm to the predictive models so Meta King gets its probabilities

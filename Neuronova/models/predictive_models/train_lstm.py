@@ -22,6 +22,12 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
+from models.predictive_models.deep_utils import (
+    FocalLoss, AsymmetricFocalLoss, get_purged_cv_splits, create_sequences,
+    make_loaders, make_class_weights, load_and_fuse_features,
+    tta_predict,
+)
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -31,24 +37,24 @@ np.random.seed(SEED)
 torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
 
 warnings.filterwarnings("ignore")
 
 # === Dataset & CV ===
 class SequenceDataset(Dataset):
-    def __init__(self, X, y=None):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        if y is not None:
-            self.y = torch.tensor(y, dtype=torch.long)
-        else:
-            self.y = None
-    def __len__(self): return len(self.X)
+    def __init__(self, X, y=None, indices=None):
+        self.X = X
+        self.y = y
+        self.indices = indices if indices is not None else np.arange(len(X))
+    def __len__(self): return len(self.indices)
     def __getitem__(self, idx): 
+        real_idx = self.indices[idx]
+        x_val = torch.as_tensor(self.X[real_idx], dtype=torch.float32)
         if self.y is not None:
-            return self.X[idx], self.y[idx]
-        return self.X[idx]
+            return x_val, torch.as_tensor(self.y[real_idx], dtype=torch.long)
+        return x_val
 
 def create_sequences(X, y, timestamps, seq_len):
     Xs, ys, ts = [], [], []
@@ -93,6 +99,11 @@ class LSTMAttentionClassifier(nn.Module):
         self.lstm_units = params["units"]
         self.lstm_layers = params["layers"]
         self.dropout_rate = params["dropout"]
+        
+        # --- NEW REGULARIZATION ---
+        self.input_ln = nn.LayerNorm(input_dim)
+        self.input_drop = nn.Dropout(self.dropout_rate)
+        
         self.lstm = nn.LSTM(
             input_dim, 
             self.lstm_units, 
@@ -118,9 +129,11 @@ class LSTMAttentionClassifier(nn.Module):
         self.fc1 = nn.Linear(self.mha_embed_dim, fc_units)
         self.relu = nn.ReLU()
         self.out = nn.Linear(fc_units, 3)
+        self.ssl_head = nn.Linear(self.mha_embed_dim, input_dim)
 
-    def forward(self, x):
+    def forward(self, x, return_sequence=False):
         # x: (batch, seq_len, features)
+        x = self.input_drop(self.input_ln(x))
         lstm_out, _ = self.lstm(x) # lstm_out: (batch, seq, units*2)
         
         # Self-attention over LSTM outputs
@@ -129,6 +142,9 @@ class LSTMAttentionClassifier(nn.Module):
         # Residual + Norm
         x_att = self.norm(lstm_out + self.dropout(attn_out))
         
+        if return_sequence:
+            return self.ssl_head(x_att)
+            
         # Global Average Pooling across the temporal dimension
         x_pooled = torch.mean(x_att, dim=1) 
         
@@ -137,26 +153,22 @@ class LSTMAttentionClassifier(nn.Module):
         return self.out(x_fc)
 
 # === Core Training Logic ===
-def configure_trainer(model, params, X_tr, y_tr, X_va, y_va, class_weights_tensor=None):
-    train_dataset = SequenceDataset(X_tr, y_tr)
-    val_dataset = SequenceDataset(X_va, y_va)
+def configure_trainer(model, params, X, y, train_idx, val_idx, class_weights_tensor=None):
+    train_dataset = SequenceDataset(X, y, train_idx)
+    val_dataset = SequenceDataset(X, y, val_idx)
     
-    # Stratified/Weighted Sampling to handle severe imbalances
-    sample_weight = compute_sample_weight("balanced", y_tr)
-    sampler = WeightedRandomSampler(sample_weight, len(sample_weight))
-
     train_loader = DataLoader(
         train_dataset, 
         batch_size=params["batch_size"], 
-        sampler=sampler, 
-        num_workers=2, 
+        shuffle=True, 
+        num_workers=0, 
         pin_memory=True
     )
     val_loader = DataLoader(
         val_dataset, 
-        batch_size=params["batch_size"]*2, 
+        batch_size=params["batch_size"], 
         shuffle=False, 
-        num_workers=2, 
+        num_workers=0, 
         pin_memory=True
     )
 
@@ -164,10 +176,12 @@ def configure_trainer(model, params, X_tr, y_tr, X_va, y_va, class_weights_tenso
     # Cosine Annealing with Warm Restarts to aggressively pop out of sharp local minima
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=15, T_mult=2, eta_min=1e-6)
     
-    if class_weights_tensor is not None:
-        criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
-    else:
-        criterion = nn.CrossEntropyLoss()
+    # FIX: Do not apply class weights here since WeightedRandomSampler already balances the batches.
+    # Applying them twice causes massive over-prediction of the minority neutral class.
+    # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE),
+    # Long/Short get gamma_neg=4 (hard-example focus). neutral_weight=2.0 boosts
+    # neutral recall without collapsing directional accuracy.
+    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=2.0)
         
     scaler = torch.amp.GradScaler('cuda') # Mixed precision
     return train_loader, val_loader, optimizer, scheduler, criterion, scaler
@@ -183,7 +197,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
         train_loss = 0.0
         
         for xb, yb in train_loader:
-            xb, yb = xb.to(device), yb.to(device)
+            xb, yb = xb.to(device, non_blocking=True), yb.to(device, non_blocking=True)
             optimizer.zero_grad()
             
             with torch.amp.autocast('cuda'):
@@ -205,7 +219,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
         val_preds, val_targets = [], []
         with torch.no_grad():
             for xb, yb in val_loader:
-                xb, yb = xb.to(device), yb.to(device)
+                xb, yb = xb.to(device, non_blocking=True), yb.to(device, non_blocking=True)
                 with torch.amp.autocast('cuda'):
                     out = model(xb)
                     loss = criterion(out.float(), yb)
@@ -217,47 +231,43 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
         val_preds = np.concatenate(val_preds)
         val_targets = np.concatenate(val_targets)
         acc = accuracy_score(val_targets, val_preds)
+        
+        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val Acc: {acc:.4f} | Wait: {wait}/{patience}")
 
         if val_loss < best_loss:
             best_loss = val_loss
             best_acc = acc
-            best_model_state = {k: v.clone() for k, v in model.state_dict().items()}
+            best_model_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             wait = 0
         else:
             wait += 1
             if wait >= patience:
+                logging.info(f"Early stopping triggered at epoch {epoch+1}")
                 break
                 
     return best_model_state, best_acc, best_loss
 
-def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="ssl", n_trials=20, n_splits=4):
-    logging.info(f"\n🚀 Forging Limit-Pushing Deep LSTM Organism ({encoder.upper()} features) for {symbol} {interval}")
+def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="ssl", n_trials=10, n_splits=3):
+    logging.info(f"\n🚀 Forging Deep LSTM Organism (SSL+Raw fusion) for {symbol} {interval}")
 
     input_file = f"data/{symbol}/{interval}/labeled.parquet"
-    encoded_path = f"models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/encoder_{symbol}_{interval}_features.npy"
-    if not os.path.exists(encoded_path):
-        raise FileNotFoundError(f"❌ Encoded file not found: {encoded_path}")
-        
     df = pd.read_parquet(input_file)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
-        
-    X_all = np.load(encoded_path)
-    # Match the end lengths due to any rolling window drops in initial parquet
-    df = df.iloc[-len(X_all):].reset_index(drop=True)
-    df = df[df["target"].isin([0, 1, 2])].reset_index(drop=True)
-    X_all = X_all[-len(df):]
-    timestamps = df["timestamp"].reset_index(drop=True)
-    y_raw = df["target"].astype(int).reset_index(drop=True)
 
-    X_seq, y_seq, ts_seq = create_sequences(X_all, y_raw.values, timestamps, seq_len)
+    # ── SSL normalization + raw feature fusion ─────────────────────────────────
+    X_all, y_all, timestamps, _ = load_and_fuse_features(symbol, interval, df)
+    X_seq, y_seq, ts_seq = create_sequences(X_all, y_all, timestamps, seq_len)
+    X_seq = X_seq.astype(np.float32)
+    y_seq = y_seq.astype(np.int64)
+
+
     logging.info(f"Generated {len(X_seq)} sequences of length {seq_len} with {X_seq.shape[2]} features.")
-    
-    # Calculate global class weights for Focal/CE Loss
-    c_weights = compute_sample_weight("balanced", y_seq)
-    classes = np.unique(y_seq)
-    class_weight_dict = dict(zip(classes, [np.mean(c_weights[y_seq == c]) for c in classes]))
-    class_weights_t = torch.tensor([class_weight_dict.get(i, 1.0) for i in range(3)], dtype=torch.float32).to(device)
+
+    # ── Focal Loss (replaces weighted CrossEntropy) ───────────────────────────
+    class_weights_t = make_class_weights(y_seq, device)
+    # crit is created fresh per-fold in configure_trainer; store weights for that
+    _cw = class_weights_t  # keep reference
 
     # === OPTUNA HYPERPARAMETER SEARCH ===
     HPO_MAX_SAMPLES = 25000
@@ -272,12 +282,12 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
         params = {
             "units": trial.suggest_categorical("units", [64, 128, 256]),
             "layers": trial.suggest_int("layers", 1, 3),
-            "heads": trial.suggest_categorical("heads", [4, 8, 16]),
-            "dropout": trial.suggest_float("dropout", 0.1, 0.5),
-            "fc_units": trial.suggest_categorical("fc_units", [32, 64, 128]),
+            "heads": trial.suggest_categorical("heads", [2, 4, 8]),
+            "fc_units": trial.suggest_categorical("fc_units", [32, 64]),
+            "dropout": trial.suggest_float("dropout", 0.3, 0.6),
             "lr": trial.suggest_float("lr", 1e-4, 5e-3, log=True),
-            "batch_size": trial.suggest_categorical("batch_size", [256, 512, 1024]),
-            "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-2, log=True)
+            "batch_size": trial.suggest_categorical("batch_size", [128, 256, 512]),
+            "weight_decay": trial.suggest_float("weight_decay", 1e-3, 1e-1, log=True)
         }
         
         # Ensure embedding dim is divisible by heads (units * 2 because bidirectional)
@@ -286,22 +296,31 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
             return 0.0 # invalid architectural combo
 
         # Fast hold-out setup for tuning
-        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=seq_len + 20)
+        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=120 + seq_len)
         cv_scores = []
         
-        for tr_idx, va_idx in splits:
-            X_tr, y_tr = X_seq_hpo[tr_idx], y_seq_hpo[tr_idx]
-            X_va, y_va = X_seq_hpo[va_idx], y_seq_hpo[va_idx]
-            
-            model = LSTMAttentionClassifier(X_seq.shape[2], params).to(device)
-            tl, vl, opt, sched, crit, scaler = configure_trainer(
-                model, params, X_tr, y_tr, X_va, y_va, class_weights_tensor=class_weights_t
-            )
-            
-            best_state, best_acc, _ = run_training(model, tl, vl, opt, sched, crit, scaler, epochs=10, patience=2)
-            cv_scores.append(best_acc)
-            
-        return np.mean(cv_scores)
+        try:
+            for tr_idx, va_idx in splits:
+                model = LSTMAttentionClassifier(X_seq.shape[2], params).to(device)
+                tl, vl, opt, sched, crit, scaler = configure_trainer(
+                    model, params, X_seq_hpo, y_seq_hpo, tr_idx, va_idx, class_weights_tensor=class_weights_t
+                )
+                
+                best_state, best_acc, _ = run_training(model, tl, vl, opt, sched, crit, scaler, epochs=10, patience=3)
+                cv_scores.append(best_acc)
+                
+                del model, tl, vl, opt, sched, crit, scaler, best_state
+                torch.cuda.empty_cache()
+                import gc; gc.collect()
+                
+            return np.mean(cv_scores)
+        except Exception as e:
+            if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
+                logging.warning(f"OOM with batch_size {params['batch_size']}, pruning trial.")
+                torch.cuda.empty_cache()
+                import gc; gc.collect()
+                raise optuna.TrialPruned()
+            raise e
 
     logging.info(f"Starting Optuna Architecture Search ({n_trials} trials)...")
     study = optuna.create_study(direction="maximize")
@@ -314,14 +333,13 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
     logging.info(f"🏆 Best LSTM Architecture Params Found:\n{best_params}")
 
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
-    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=seq_len + 20)
+    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=120 + seq_len)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/lstm_ensemble"
     os.makedirs(models_dir, exist_ok=True)
     
     oof_probs = np.zeros((len(X_seq), 3))
     valid_eval_indices = []
-    trained_models = []
 
     # Save architecture params for live inference
     best_params["input_dim"] = X_seq.shape[2]
@@ -331,36 +349,123 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
 
     for fold, (train_idx, eval_idx) in enumerate(splits):
         valid_eval_indices.extend(eval_idx)
-        X_tr, y_tr = X_seq[train_idx], y_seq[train_idx]
-        X_va, y_va = X_seq[eval_idx], y_seq[eval_idx]
         
         model = LSTMAttentionClassifier(X_seq.shape[2], best_params).to(device)
         tl, vl, opt, sched, crit, scaler = configure_trainer(
-            model, best_params, X_tr, y_tr, X_va, y_va, class_weights_tensor=class_weights_t
+            model, best_params, X_seq, y_seq, train_idx, eval_idx, class_weights_tensor=class_weights_t
         )
         
-        logging.info(f"Training Deep Fold {fold+1}/{n_splits}...")
+        # === PHASE 1: SSL PRETRAINING ===
+        logging.info(f"Phase 1: Masked Sequence Pretraining for Fold {fold+1}...")
+        
+        # Create DataLoader for a subset of the train fold data (unsupervised pretraining to prevent leakage)
+        ssl_indices = np.random.choice(train_idx, min(30000, len(train_idx)), replace=False)
+        full_dataset = torch.utils.data.TensorDataset(torch.as_tensor(X_seq[ssl_indices], dtype=torch.float32))
+        full_loader = torch.utils.data.DataLoader(full_dataset, batch_size=best_params["batch_size"], shuffle=True, pin_memory=True, num_workers=0)
+        
+        ssl_lr = max(best_params["lr"] * 2, 5e-4) # SSL needs higher LR
+        ssl_optimizer = torch.optim.Adam(model.parameters(), lr=ssl_lr)
+        model.train()
+        
+        best_ssl_loss = float('inf')
+        ssl_patience_counter = 0
+        ssl_patience = 4
+        best_ssl_state = None
+        
+        for epoch in range(15):
+            ssl_loss_total = 0.0
+            for (xb,) in full_loader:
+                xb = xb.to(device, non_blocking=True)
+                mask = torch.rand(xb.shape[:2], device=device) < 0.15
+                masked_xb = xb.clone()
+                masked_xb[mask] = 0.0
+                
+                ssl_optimizer.zero_grad()
+                with torch.amp.autocast('cuda'):
+                    reconstruction = model(masked_xb, return_sequence=True)
+                    loss = torch.nn.functional.mse_loss(reconstruction[mask], xb[mask])
+                
+                scaler.scale(loss).backward()
+                scaler.step(ssl_optimizer)
+                scaler.update()
+                ssl_loss_total += loss.item() * xb.size(0)
+                
+            epoch_loss = ssl_loss_total / len(full_loader.dataset)
+            logging.info(f"  SSL Epoch {epoch+1}/15 - MSE Loss: {epoch_loss:.4f}")
+            
+            if epoch_loss < best_ssl_loss:
+                best_ssl_loss = epoch_loss
+                best_ssl_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                ssl_patience_counter = 0
+            else:
+                ssl_patience_counter += 1
+                
+            if epoch_loss < 0.05:
+                logging.info(f"  SSL converged sufficiently at epoch {epoch+1}")
+                if best_ssl_state is not None:
+                    model.load_state_dict(best_ssl_state)
+                break
+
+            if ssl_patience_counter >= ssl_patience:
+                logging.info(f"  SSL Early stopping triggered at epoch {epoch+1}")
+                if best_ssl_state is not None:
+                    model.load_state_dict(best_ssl_state)
+                break
+                
+        logging.info(f"  Final SSL Pretraining Loss: {best_ssl_loss:.4f}")
+        # Free up RAM and VRAM from SSL phase to avoid OOM killer
+        del full_dataset, full_loader, ssl_optimizer
+        torch.cuda.empty_cache()
+        import gc; gc.collect()
+            
+        # === PHASE 2: SUPERVISED FINE-TUNING ===
+        logging.info(f"Phase 2: Supervised Fine-Tuning for Fold {fold+1}...")
+        # Freeze backbone for first 5 epochs
+        for param in model.lstm.parameters():
+            param.requires_grad = False
+        for param in model.attention.parameters():
+            param.requires_grad = False
+            
+        # Before frozen phase, replace optimizer
+        frozen_opt = torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=best_params["lr"], weight_decay=best_params["weight_decay"]
+        )
+        frozen_sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(frozen_opt, T_0=5)
         best_state, best_acc, _ = run_training(
-            model, tl, vl, opt, sched, crit, scaler, epochs=25, patience=5
+            model, tl, vl, frozen_opt, frozen_sched, crit, scaler, epochs=5, patience=5
         )
         
         model.load_state_dict(best_state)
-        trained_models.append(model)
+        # Unfreeze backbone
+        for param in model.parameters():
+            param.requires_grad = True
+            
+        # Reinitialize optimizer with differential learning rates for full fine-tuning
+        opt = torch.optim.AdamW([
+            {"params": model.lstm.parameters(), "lr": best_params["lr"] * 0.1},
+            {"params": model.attention.parameters(), "lr": best_params["lr"] * 0.1},
+            {"params": model.fc1.parameters()},
+            {"params": model.out.parameters()},
+        ], lr=best_params["lr"], weight_decay=best_params["weight_decay"])
+        sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(opt, T_0=15, T_mult=2, eta_min=1e-6)
+
+        best_state, best_acc, _ = run_training(
+            model, tl, vl, opt, sched, crit, scaler, epochs=95, patience=15
+        )
+        
+        model.load_state_dict(best_state)
         
         # Save fold model
         torch.save(best_state, f"{models_dir}/lstm_fold_{fold}.pt")
         
-        # OOF Predictions
+        # OOF Predictions with TTA (5 augmented passes averaged)
         model.eval()
-        fold_probs = []
-        with torch.no_grad():
-            for xb, _ in vl:
-                xb = xb.to(device)
-                with torch.amp.autocast('cuda'):
-                    out = model(xb)
-                fold_probs.append(torch.softmax(out, dim=1).cpu().numpy())
-        fold_probs = np.concatenate(fold_probs)
-        oof_probs[eval_idx] = fold_probs
+        oof_probs[eval_idx] = tta_predict(model, vl, device, n_aug=4)
+
+        del model, tl, vl, opt, sched, crit, scaler
+        torch.cuda.empty_cache()
+        import gc; gc.collect()
 
     logging.info(f"✅ Deep Ensemble Models saved to {models_dir}")
 
@@ -372,8 +477,16 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=30, encoder="s
 
     logging.info(f"\n--- 💯 Deep Ensemble OOF Results ---")
     logging.info(f"Test Accuracy: {accuracy_score(y_true_eval, preds_eval):.4f}")
-    logging.info(f"LogLoss: {log_loss(y_true_eval, probs_eval):.4f}")
+    logging.info(f"LogLoss: {log_loss(y_true_eval, probs_eval, labels=[0, 1, 2]):.4f}")
     logging.info(f"F1 Score: {f1_score(y_true_eval, preds_eval, average='macro'):.4f}")
+    
+    # Calculate High-Conviction Accuracy
+    confidences = np.max(probs_eval, axis=1)
+    high_conv_idx = confidences > 0.70
+    if np.sum(high_conv_idx) > 0:
+        hc_acc = accuracy_score(y_true_eval[high_conv_idx], preds_eval[high_conv_idx])
+        logging.info(f"🔥 High-Conviction Accuracy (>0.70 prob): {hc_acc:.4f} (on {np.sum(high_conv_idx)} trades)")
+        
     logging.info(f"\n{classification_report(y_true_eval, preds_eval, zero_division=0)}")
 
     # === SAVE OOF SOFT PRED FILE ===
@@ -395,10 +508,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--seq_len", type=int, default=30)
+    parser.add_argument("--seq_len", type=int, default=96)
     parser.add_argument("--encoder", type=str, default="ssl")
     parser.add_argument("--trials", type=int, default=10)
-    parser.add_argument("--splits", type=int, default=4)
+    parser.add_argument("--splits", type=int, default=3)
     args = parser.parse_args()
 
     for sym in args.symbols:

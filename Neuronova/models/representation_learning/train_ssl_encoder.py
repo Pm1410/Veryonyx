@@ -21,8 +21,30 @@ if MODELS_DIR not in sys.path:
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
 from ssl_encoder import SSLTransformerEncoder
-from ssl_dataset import SequenceDataset
+from torch.utils.data import Dataset
+
+class SequenceDataset(Dataset):
+    def __init__(self, data, sequence_len, regimes=None):
+        self.data = torch.tensor(data, dtype=torch.float32)
+        self.sequence_len = sequence_len
+        if regimes is not None:
+            self.regimes = torch.tensor(regimes, dtype=torch.long)
+        else:
+            self.regimes = None
+
+    def __len__(self):
+        return len(self.data) - self.sequence_len + 1
+
+    def __getitem__(self, idx):
+        seq = self.data[idx : idx + self.sequence_len]
+        if self.regimes is not None:
+            label = self.regimes[idx + self.sequence_len - 1]
+            return seq, label
+        return seq
 from utils.logger import info as _log
 
 
@@ -107,26 +129,17 @@ class SupConLoss(nn.Module):
         return loss
 
 
-# === Clean input to 232 features
-def trim_input_columns(df, expected_dim=232):
+# === Clean input and determine dimension dynamically
+def prepare_input_columns(df):
     ignore_cols = [
         "timestamp", "latent_pc_1", "latent_pc_2", "latent_pc_3",
         "latent_pc_4", "latent_pc_5", "latent_regime",
-        "volatility_regime"
+        "volatility_regime", "target", "target_return",
+        "position_type", "pnl", "exit_price", "exit_time"
     ]
-    df = df.drop(columns=[col for col in df.columns if col in ignore_cols], errors='ignore')
-
-    current_cols = df.columns.tolist()
-    if len(current_cols) > expected_dim:
-        _log(f"⚠️ Trimming {len(current_cols)} → {expected_dim} features")
-        return df[current_cols[:expected_dim]]
-    elif len(current_cols) < expected_dim:
-        _log(f"⚠️ Padding {len(current_cols)} → {expected_dim} features")
-        for i in range(expected_dim - len(current_cols)):
-            df[f"pad_ssl_{i}"] = 0
-        return df
-    return df
-
+    df_clean = df.drop(columns=[col for col in df.columns if col in ignore_cols], errors='ignore')
+    _log(f"🧠 Dynamic Input Shape detected: {df_clean.shape[1]} features")
+    return df_clean
 
 def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
     _log(f"🔧 Training SSL encoder for {symbol}-{timeframe}")
@@ -159,8 +172,26 @@ def train_ssl_encoder(symbol, timeframe, input_path, output_path, config):
         regimes = None
         _log(f"⚠️ No latent_regime labels found. Falling back to pure VICReg.")
         
-    df_trimmed = trim_input_columns(df, expected_dim=input_dim)
-    data = df_trimmed.values.astype(np.float32)
+    df_clean = prepare_input_columns(df)
+    data = df_clean.values.astype(np.float32)
+    
+    # === DYNAMICALLY OVERRIDE CONFIG INPUT DIM ===
+    actual_input_dim = df_clean.shape[1]
+    if actual_input_dim != input_dim:
+        _log(f"🔄 Dynamically overriding config input_dim from {input_dim} to {actual_input_dim}")
+        input_dim = actual_input_dim
+        # Update config file automatically so Dreamer RL picks up the new dim
+        try:
+            cfg_path_abs = os.path.join(ROOT_DIR, "config", "dreamer_config.yaml")
+            with open(cfg_path_abs, "r") as f:
+                full_cfg = yaml.safe_load(f)
+            full_cfg["encoder"]["input_dim"] = input_dim
+            full_cfg["env"]["raw_input_dim"] = input_dim
+            with open(cfg_path_abs, "w") as f:
+                yaml.dump(full_cfg, f, default_flow_style=False)
+            _log(f"✅ Updated dreamer_config.yaml with dynamic input_dim: {input_dim}")
+        except Exception as e:
+            _log(f"⚠️ Failed to update yaml config dynamically: {e}")
 
     # === Normalize + Load Dataset
     scaler_data = StandardScaler()

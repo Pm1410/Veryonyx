@@ -9,8 +9,9 @@ def enforce_gpu():
         raise EnvironmentError("GPU NOT AVAILABLE")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-def get_purged_cv_splits(X, n_splits=5, embargo=20):
+def get_purged_cv_splits(X, n_splits=5, embargo=150):
     """Expanding window time-series split with an embargo carefully preventing data leaks."""
+    embargo = max(embargo, 150)
     n_samples = len(X)
     if n_samples < 100:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
@@ -47,12 +48,14 @@ def load_data(symbol, interval, root_dir):
     df = pd.read_parquet(path)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
+        
+    
     df = df.replace([np.inf,-np.inf],np.nan).dropna()
     if "timestamp" in df.columns:
         df.set_index("timestamp", inplace=True)
 
     df = df[df["target"].isin([0, 1, 2])]
-    y = df["target_3class"].astype(int)
+    y = df["target"].astype(int)
 
     drop_cols = [
         "target", "target_3class", "target_binary", "future_return",

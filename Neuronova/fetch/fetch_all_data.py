@@ -7,6 +7,9 @@ import sys
 from fetch_macro_data import main as fetch_macro
 from fetch_ohlcv import fetch_binance_ohlcv, save_data
 from sentiment_api_connector import fetch_fear_greed_index, save_sentiment_score
+from fetch_funding_rates import fetch_funding_history
+from fetch_metrics import main as fetch_metrics
+from fetch_liquidations import main as fetch_liquidations
 
 # === FORCE PROJECT ROOT ===
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,8 +29,8 @@ CANDLE_COUNTS = {
 
 os.chdir(PROJECT_ROOT)
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-TIMEFRAMES = ["1h", "4h", "1d"]
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "BNBUSDT", "DOGEUSDT"]
+TIMEFRAMES = ["15m", "1h", "4h", "1d"]
 DATA_ROOT = os.path.abspath(os.path.join(PROJECT_ROOT, "data"))
 
 def fetch_and_save_ohlcv():
@@ -48,6 +51,22 @@ def fetch_and_save_sentiment():
         score["timestamp"] = datetime.utcnow()
         save_sentiment_score(score)
 
+def fetch_and_save_funding():
+    for symbol in SYMBOLS:
+        print(f"\n💸 Fetching Funding Rates: {symbol}")
+        try:
+            fetch_funding_history(symbol)
+        except Exception as e:
+            print(f"[⚠️] Funding fetch failed for {symbol}: {e}")
+
+def fetch_and_save_metrics():
+    for symbol in SYMBOLS:
+        print(f"\n📊 Fetching Metrics (Open Interest, L/S): {symbol}")
+        try:
+            fetch_metrics(symbol)
+        except Exception as e:
+            print(f"[⚠️] Metrics fetch failed for {symbol}: {e}")
+
 def main():
     print("🚀 Starting Unified Fetch Pipeline...")
 
@@ -60,6 +79,12 @@ def main():
 
     # 3. Sentiment Score
     fetch_and_save_sentiment()
+    
+    # 4. Funding Rates
+    fetch_and_save_funding()
+    
+    # 5. Metrics (Open Interest, L/S)
+    fetch_and_save_metrics()
 
     print("\n✅ All data fetched successfully!")
 

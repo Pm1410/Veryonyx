@@ -96,11 +96,15 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
     df = pd.read_parquet(input_file)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
+        
 
     df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
     df = df.sort_values("timestamp").reset_index(drop=True)
 
     y = df["target"].astype(int).values
+    dist = pd.Series(y).value_counts(normalize=True).sort_index()
+    logging.info(f"Label distribution (0=DOWN, 1=NEUTRAL, 2=UP):\n{dist.to_string()}")
+
     timestamps = df["timestamp"].values
 
     drop_cols = [
@@ -124,12 +128,10 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
     # === OPTUNA SEARCH ===
     # Pre-slice data for HPO to drastically reduce search time while preserving distribution
     HPO_MAX_SAMPLES = 25000
-    if len(X) > HPO_MAX_SAMPLES:
-        X_hpo = X[-HPO_MAX_SAMPLES:]
-        y_hpo = y[-HPO_MAX_SAMPLES:]
-    else:
-        X_hpo = X
-        y_hpo = y
+    hpo_start = max(0, len(X) // 4)
+    hpo_end = hpo_start + HPO_MAX_SAMPLES
+    X_hpo = X[hpo_start:hpo_end]
+    y_hpo = y[hpo_start:hpo_end]
 
     def objective(trial):
         params = {
@@ -149,7 +151,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
         }
 
         # Fast CV for tuning
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=1, embargo=20)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
         cv_scores = []
 
         for tr_idx, va_idx in splits:
@@ -162,17 +164,26 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
                     X_tr = np.vstack([X_tr, X_tr[0:1]])
                     y_tr = np.append(y_tr, c)
 
+            # Hedge fund calibration: 2.0, not 2.5
+            w_dict = {0: 1.0, 1: 2.0, 2: 1.0}
+
             clf = TabNetClassifier(**params)
             clf.fit(
                 X_train=X_tr, y_train=y_tr,
                 eval_set=[(X_va, y_va)],
                 eval_name=['valid'],
                 eval_metric=['logloss'],
-                max_epochs=10, patience=2,
-                batch_size=2048, virtual_batch_size=256
+                max_epochs=100, patience=10,
+                batch_size=2048, virtual_batch_size=256,
+                weights=w_dict
             )
             val_preds = clf.predict_proba(X_va)
-            cv_scores.append(log_loss(y_va, val_preds, labels=[0, 1, 2]))
+            preds_cls = np.argmax(val_preds, axis=1)
+            ll = log_loss(y_va, val_preds, labels=[0, 1, 2])
+            # Neutral F1 bonus: precision-recall balance on neutral class
+            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
+            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
+            cv_scores.append(ll - 0.2 * neutral_f1_val)
 
         return np.mean(cv_scores)
 
@@ -208,17 +219,20 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
                 X_tr = np.vstack([X_tr, X_tr[0:1]])
                 y_tr = np.append(y_tr, c)
 
+        # Hedge fund calibration: 2.0, not 2.5
+        w_dict = {0: 1.0, 1: 2.0, 2: 1.0}
+
         clf = TabNetClassifier(**best_params)
         logging.info(f"Training TabNet Fold {fold+1}/{n_splits}...")
-        sw_tr = compute_sample_weight("balanced", y_tr)
+
         clf.fit(
             X_train=X_tr, y_train=y_tr,
             eval_set=[(X_va, y_va)],
             eval_name=['valid'],
-            eval_metric=['accuracy'],
-            max_epochs=40, patience=5,
+            eval_metric=['logloss'],
+            max_epochs=100, patience=10,
             batch_size=2048, virtual_batch_size=256,
-            weights=1  # use class-balanced sampling within TabNet
+            weights=w_dict
         )
 
         clf.save_model(f"{models_dir}/tabnet_fold_{fold}")
@@ -230,12 +244,24 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
         print(f"  └─ Fold {fold+1} done | Acc: {acc:.4f}")
 
     # === SAVE OOF ===
-    df_preds = pd.DataFrame(oof_probs, columns=["prob_down", "prob_neutral", "prob_up"])
-    df_preds["timestamp"] = timestamps
-    # Filter to only the indices that were predicted out-of-fold
-    eval_idx_all = np.concatenate([idx for _, idx in splits])
-    df_preds = df_preds.iloc[eval_idx_all].reset_index(drop=True)
+    eval_idx_all = np.sort(np.concatenate([idx for _, idx in splits]))
+    final_probs = oof_probs[eval_idx_all]
+    final_targets = y[eval_idx_all]
+    
+    preds_class = np.argmax(final_probs, axis=1)
+    logging.info(f"\n--- 💯 TabNet Meta-Ensemble OOF Results ---")
+    logging.info(f"Test Accuracy: {accuracy_score(final_targets, preds_class):.4f}")
+    logging.info(f"LogLoss: {log_loss(final_targets, final_probs, labels=[0, 1, 2]):.4f}")
+    logging.info(f"F1 Score: {f1_score(final_targets, preds_class, average='macro'):.4f}")
+    logging.info(f"\n{classification_report(final_targets, preds_class)}")
+
+    df_preds = pd.DataFrame(final_probs, columns=["prob_down", "prob_neutral", "prob_up"])
+    df_preds["timestamp"] = timestamps[eval_idx_all]
+    df_preds.sort_values("timestamp", inplace=True)
+    df_preds.reset_index(drop=True, inplace=True)
     df_preds["model"] = "tabnet_ensemble"
+    
+    logging.info(f"Is Chronologically Sorted: {df_preds['timestamp'].is_monotonic_increasing}")
 
     pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
     os.makedirs(pred_out_path, exist_ok=True)
@@ -253,7 +279,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)

@@ -1,43 +1,30 @@
 import os
-import logging
 import joblib
 import optuna
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier
-from sklearn.metrics import f1_score
-from sklearn.isotonic import IsotonicRegression
+from sklearn.metrics import accuracy_score, classification_report, log_loss, f1_score
 from sklearn.utils.class_weight import compute_class_weight
 import torch
-
 import sys
+
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
+import logging
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
 optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-CONF_THRESH = 0.55
-ENTROPY_THRESH = 0.9
-
-# ================= GPU =================
 
 def enforce_gpu():
     if not torch.cuda.is_available():
         raise EnvironmentError("GPU NOT AVAILABLE")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-# ================= UTILS =================
-
-def entropy(p):
-    return -np.sum(p * np.log(p + 1e-9), axis=1)
-
-def get_purged_cv_splits(X, n_splits=5, embargo=20):
-    """Expanding window time-series split with an embargo carefully preventing data leaks."""
-    n_samples = len(X)
-    if n_samples < 100:
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=150):
+    if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
     fold_size = n_samples // (n_splits + 1)
@@ -64,341 +51,199 @@ def get_purged_cv_splits(X, n_splits=5, embargo=20):
         
     return splits
 
-# ================= TRIPLE BARRIER =================
-
-def triple_barrier(close, horizon=20, vol_window=50):
-    ret = close.pct_change()
-    vol = ret.rolling(vol_window).std()
-
-    mult = 2.2   # crypto wider barrier
-    labels = np.ones(len(close))
-
-    for i in range(len(close) - horizon):
-        p0 = close.iloc[i]
-        v = vol.iloc[i]
-
-        if np.isnan(v):
-            continue
-
-        upper = p0 * (1 + mult * v)
-        lower = p0 * (1 - mult * v)
-        future = close.iloc[i:i+horizon]
-
-        if future.max() >= upper:
-            labels[i] = 2
-        elif future.min() <= lower:
-            labels[i] = 0
-
-    return labels
-
-# ================= REGIME =================
-
-def add_regime(df):
-    df["vol"] = df["close"].pct_change().rolling(50).std()
-    df["ema_fast"] = df["close"].ewm(20).mean()
-    df["ema_slow"] = df["close"].ewm(100).mean()
-
-    # 3 regimes only: 0=bull-low-vol, 1=bear-low-vol, 2=high-vol
-    # default=2 (not 3!) to prevent a spurious 4th regime causing 4x training time
-    df["regime"] = np.select(
-        [
-            (df.ema_fast > df.ema_slow) & (df.vol < df.vol.median()),
-            (df.ema_fast < df.ema_slow) & (df.vol < df.vol.median()),
-        ],
-        [0, 1],
-        default=2  # everything high-vol → regime 2
-    )
-
-    return df
-
-# ================= DATA =================
-
 def load_data(symbol, interval):
     df = pd.read_parquet(f"data/{symbol}/{interval}/labeled.parquet")
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
+        
+
     df = df.replace([np.inf,-np.inf],np.nan).dropna()
     if "timestamp" in df.columns:
         df.set_index("timestamp", inplace=True)
 
-    # ✅ Use the curated target from labeled.parquet (reward-based EHP labels)
-    # DO NOT override with custom triple_barrier — that diverges from the pipeline
     df = df[df["target"].isin([0, 1, 2])]
-    df = add_regime(df)
-
     y = df["target"].astype(int)
+    dist = pd.Series(y).value_counts(normalize=True).sort_index()
+    logging.info(f"Label distribution (0=DOWN, 1=NEUTRAL, 2=UP):\n{dist.to_string()}")
+
 
     drop_cols = [
         "target", "target_3class", "target_binary", "future_return",
         "tp_price", "sl_price", "tp_hit", "sl_hit",
         "hit_both", "target_hit", "stop_hit",
         "tp_return", "sl_return", "ehp",
-        "reward", "pnl", "meta_action", "tp", "sl", "conf_score"
+        "reward", "pnl", "meta_action", "tp", "sl", "conf_score", "regime"
     ]
 
     X = df.drop(columns=[c for c in drop_cols if c in df.columns], errors="ignore")
-    X = X.select_dtypes(include=[np.number])  # remove bool/object columns
-    # Drop all-zero pad_* columns (96 zero-variance columns from SSL encoder padding)
+    X = X.select_dtypes(include=[np.number])
     pad_cols = [c for c in X.columns if c.startswith("pad_")]
     X = X.drop(columns=pad_cols)
-    # Sort for time-series splits
     X = X.sort_index()
     y = y.reindex(X.index)
     
-    return X, y, df["regime"].reindex(X.index)
-
-# ================= WEIGHTS =================
+    return X, y
 
 def compute_weights(y):
-    c = np.unique(y)
-    w = compute_class_weight("balanced", classes=c, y=y)
-    weight_dict = dict(zip(c, w))
-    for i in [0, 1, 2]:
-        if i not in weight_dict:
-            weight_dict[i] = 1.0
-    return weight_dict
+    # Hedge fund calibration target: 2.0 is selective, not blunt.
+    # Neutral recall will improve without collapsing Long/Short recall.
+    return {0: 1.0, 1: 2.0, 2: 1.0}
 
-# ================= OPTUNA =================
+def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
+    enforce_gpu()
+    logging.info(f"\n🚀 Training Limit-Pushing CatBoost Organism for {symbol} {interval}")
 
-def get_objective(Xr, yr, weights, n_splits=3):
+    try:
+        X, y = load_data(symbol, interval)
+    except Exception as e:
+        logging.error(f"❌ Failed to load/validate {symbol}- {interval}: {e}")
+        return
+
+    label_dist = y.value_counts(normalize=True)
+    logging.info(f"Label distribution:\n{label_dist}")
+    for cls in [0, 1, 2]:
+        assert label_dist.get(cls, 0) >= 0.005, f"🚨 Class {cls} has <0.5% representation ({label_dist.get(cls,0):.1%}). Labeling is broken. Abort."
+    assert label_dist.get(1, 0) < 0.90, "🚨 Neutral class >90%! TP/SL params are wrong. Abort."
+
+
+    weights = compute_weights(y)
+
     def objective(trial):
         params = {
             "iterations": trial.suggest_int("iterations", 200, 800),
             "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.1, log=True),
             "depth": trial.suggest_int("depth", 4, 8),
-            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1e-3, 15.0, log=True),
-            "random_strength": trial.suggest_float("random_strength", 0.1, 5.0),
-            "subsample": trial.suggest_float("subsample", 0.5, 0.95),
-            "min_data_in_leaf": trial.suggest_int("min_data_in_leaf", 5, 100),
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 50.0, log=True),
+            "random_strength": trial.suggest_float("random_strength", 0.1, 10.0),
+            "subsample": trial.suggest_float("subsample", 0.4, 0.9),
+            "min_data_in_leaf": trial.suggest_int("min_data_in_leaf", 50, 500),
             "border_count": trial.suggest_int("border_count", 64, 254),
             "bootstrap_type": "Bernoulli",
             "grow_policy": "Lossguide",
-            "max_leaves": trial.suggest_int("max_leaves", 16, 256),
+            "max_leaves": trial.suggest_int("max_leaves", 16, 128),
             "loss_function": "MultiClass",
-            "eval_metric": "TotalF1",
             "task_type": "GPU",
             "devices": "0",
             "class_weights": weights,
-            "early_stopping_rounds": 100,
+            "early_stopping_rounds": 50,
             "verbose": False
         }
 
         scores = []
-        splits = get_purged_cv_splits(Xr, n_splits=n_splits, embargo=20)
-        
+        splits = get_purged_cv_splits(len(X), n_splits=1, embargo=150)
+
         for tr_idx, va_idx in splits:
             m = CatBoostClassifier(**params)
             m.fit(
-                Xr.iloc[tr_idx], yr.iloc[tr_idx],
-                eval_set=(Xr.iloc[va_idx], yr.iloc[va_idx]),
+                X.iloc[tr_idx], y.iloc[tr_idx],
+                eval_set=(X.iloc[va_idx], y.iloc[va_idx]),
                 use_best_model=True
             )
-            p = m.predict(Xr.iloc[va_idx]).astype(int).flatten()
-            mask = p != 1
-            if mask.sum() < 5: 
-                scores.append(0.0)
-                continue
-            scores.append(f1_score(yr.iloc[va_idx][mask], p[mask], average="macro"))
+            proba = m.predict_proba(X.iloc[va_idx])
+            preds_cls = np.argmax(proba, axis=1)
+            ll = log_loss(y.iloc[va_idx], proba, labels=[0, 1, 2])
+            # Neutral F1 bonus: same minimise-logloss-minus-neutral_f1 pattern as LGBM
+            neutral_f1 = f1_score(y.iloc[va_idx], preds_cls, labels=[1], average=None, zero_division=0)
+            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
+            scores.append(ll - 0.2 * neutral_f1_val)
 
-        return np.mean(scores) if scores else 0.0
-    return objective
+        return np.mean(scores) if scores else 10.0
 
-# ================= TRAIN =================
+    logging.info(f"Starting Optuna search ({n_trials} trials)...")
+    study = optuna.create_study(direction="minimize")
+    study.optimize(objective, n_trials=n_trials)
 
-def train_catboost_final(symbol, interval, n_trials=8, n_splits=3):
-    enforce_gpu()
-    logging.info(f"\n🚀 Training Limit-Pushing CatBoost Organism for {symbol} {interval}")
+    p = study.best_params
+    p["grow_policy"] = "Lossguide"
+    p.update({
+        "bootstrap_type": "Bernoulli",
+        "loss_function": "MultiClass",
+        "task_type": "GPU",
+        "devices": "0",
+        "class_weights": weights,
+        "od_type": "Iter",
+        "od_wait": 200,
+        "verbose": False
+    })
+    logging.info(f"🏆 Best Params: {p}")
 
-    try:
-        X, y, regime = load_data(symbol, interval)
-    except Exception as e:
-        logging.error(f"❌ Failed to load/validate {symbol}- {interval}: {e}")
-        return
-
-    models = {}        # models[regime][fold]
-    calibrators = {}   # calibrators[regime][fold]
-    feature_importances = {} # avg importance per regime
+    models = []
+    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=150)
     
-    meta_rows = []
-    meta_targets = []
+    oof_probs = np.zeros((len(X), 3))
     
-    out_probs_all = []
-    out_idx_all = []
+    model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/catboost_ensemble"
+    os.makedirs(model_dir, exist_ok=True)
 
-    for r in sorted(regime.unique()):
-        logging.info(f"\n--- Processing Regime {r} ---")
-        idx = regime == r
-        Xr, yr = X[idx], y[idx]
-        
-        if len(Xr) < 100:
-            logging.warning(f"Regime {r} has too few samples ({len(Xr)}). Skipping.")
-            continue
+    for fold, (train_idx, eval_idx) in enumerate(splits):
+        p["random_seed"] = 42 + fold
 
-        weights = compute_weights(yr)
+        # === Hedge fund smart sample weights ===
+        y_fold_train = y.iloc[train_idx]
+        sw_fold = np.array([weights[c] for c in y_fold_train.values], dtype=float)
+        # ATR-tight boost: ambiguous bars near the TP/SL boundary get extra weight
+        if "atr_14" in X.columns and "close" in X.columns:
+            atr_pct = (X.iloc[train_idx]["atr_14"] / X.iloc[train_idx]["close"].replace(0, np.nan)).fillna(0)
+            tight_barrier = atr_pct < atr_pct.median()
+            sw_fold[tight_barrier.values] *= 1.3
 
-        logging.info(f"Starting Optuna search for Regime {r} ({n_trials} trials)...")
-        study = optuna.create_study(direction="maximize")
-        study.optimize(get_objective(Xr, yr, weights, n_splits=3), n_trials=n_trials)
+        model = CatBoostClassifier(**p)
 
-        p = study.best_params
-        p["grow_policy"] = "Lossguide"
-        p.update({
-            "bootstrap_type": "Bernoulli",
-            "loss_function": "MultiClass",
-            "task_type": "GPU",
-            "devices": "0",
-            "class_weights": weights,
-            "od_type": "Iter",
-            "od_wait": 200,
-            "verbose": False
-        })
-        logging.info(f"🏆 Best Params for Regime {r}: {p}")
-
-        models[r] = []
-        calibrators[r] = []
-        regime_importances = []
-        
-        # Purged CV for full OOF generation & ensembling
-        splits = get_purged_cv_splits(Xr, n_splits=n_splits, embargo=20)
-        
-        oof_probs = np.zeros((len(Xr), 3))
-        valid_eval_indices = []
-
-        for fold, (train_idx, eval_idx) in enumerate(splits):
-            # Skip folds where train or eval split is missing any of the 3 classes
-            train_classes = set(yr.iloc[train_idx].unique())
-            eval_classes  = set(yr.iloc[eval_idx].unique())
-            required = {0, 1, 2}
-            if not required.issubset(train_classes):
-                missing = required - train_classes
-                logging.warning(f"Regime {r} Fold {fold}: train missing class(es) {missing} — skipping fold to avoid degenerate model.")
-                continue
-            if not required.issubset(eval_classes):
-                missing = required - eval_classes
-                logging.warning(f"Regime {r} Fold {fold}: eval missing class(es) {missing} — skipping fold.")
-                continue
-
-            valid_eval_indices.extend(eval_idx)
-            
-            p["random_seed"] = 42 + fold
-            model = CatBoostClassifier(**p)
-
-            model.fit(
-                Xr.iloc[train_idx], yr.iloc[train_idx],
-                eval_set=(Xr.iloc[eval_idx], yr.iloc[eval_idx]),
-                use_best_model=True
-            )
-
-            probs = model.predict_proba(Xr.iloc[eval_idx])
-            oof_probs[eval_idx] = probs
-            
-            models[r].append(model)
-            regime_importances.append(model.get_feature_importance())
-
-            # ================= PROBABILITY CALIBRATION =================
-            cal = IsotonicRegression(out_of_bounds="clip")
-            correct = (np.argmax(probs, axis=1) == yr.iloc[eval_idx].values).astype(int)
-            cal.fit(probs.max(axis=1), correct)
-            calibrators[r].append(cal)
-
-            # ================= META FEATURES =================
-            conf = probs.max(axis=1)
-            ent = entropy(probs)
-            spread = probs[:, 2] - probs[:, 0]
-            margin = np.sort(probs, axis=1)[:, -1] - np.sort(probs, axis=1)[:, -2]
-
-            # Stack fundamental features + meta inference outputs
-            meta_features = np.column_stack([conf, ent, spread, margin])
-            # Augment with original features so meta-classifier learns context
-            combined_meta = np.hstack([meta_features, Xr.iloc[eval_idx].values])
-            
-            meta_rows.append(combined_meta)
-            meta_targets.append(correct)
-
-            # Final soft output saving (preserve full data depth for Meta-Model)
-            out_probs_all.append(probs)
-            out_idx_all.append(Xr.iloc[eval_idx].index)
-            
-        feature_importances[r] = np.mean(regime_importances, axis=0)
-
-    # ================= ADVANCED META CLASSIFIER =================
-    if len(meta_rows) > 0:
-        logging.info("\n🧠 Training Advanced Meta Classification Organism")
-        meta_X = np.vstack(meta_rows)
-        meta_y = np.concatenate(meta_targets)
-        
-        mc_weights = compute_weights(meta_y)
-        meta_weight_dict = {0: mc_weights.get(0, 1.0), 1: mc_weights.get(1, 1.0)}
-
-        meta = CatBoostClassifier(
-            iterations=800,
-            depth=6,
-            learning_rate=0.02,
-            loss_function="Logloss",
-            grow_policy="Lossguide",
-            task_type="GPU",
-            devices="0",
-            early_stopping_rounds=150,
-            class_weights=meta_weight_dict,
-            verbose=200
-        )
-        # Train Meta-Classifier with a random split (OOF features are not time series logic locked)
-        meta_idx = np.random.permutation(len(meta_X))
-        meta_split = int(len(meta_X) * 0.85)
-        
-        mX_tr, mX_va = meta_X[meta_idx[:meta_split]], meta_X[meta_idx[meta_split:]]
-        my_tr, my_va = meta_y[meta_idx[:meta_split]], meta_y[meta_idx[meta_split:]]
-        
-        if len(np.unique(my_tr)) > 1 and len(np.unique(my_va)) > 1:
-            meta.fit(mX_tr, my_tr, eval_set=(mX_va, my_va), use_best_model=True)
-        else:
-            meta.fit(meta_X, meta_y) 
-
-        os.makedirs(f"models/trained/Assets/{symbol}/{interval}/Classical ML/catboost_ensemble", exist_ok=True)
-        joblib.dump({
-            "models": models,
-            "calibrators": calibrators,
-            "meta": meta,
-            "feature_columns": X.columns.tolist() 
-        }, f"models/trained/Assets/{symbol}/{interval}/Classical ML/catboost_ensemble/catboost_regime.pkl")
-        logging.info(f"✅ Saved OOF Ensembles and High-dimensional Meta-Classifier")
-    else:
-        logging.warning("⚠️ Meta-classifier skipped due to empty OOF rows.")
-
-    # ================= FINAL SOFT OUTPUT (TRIPLE BARRIER READY) =================
-    if out_probs_all:
-        probs = np.vstack(out_probs_all)
-        idx = np.concatenate(out_idx_all)
-
-        df = pd.DataFrame(
-            probs,
-            columns=["prob_down", "prob_neutral", "prob_up"],
-            index=idx
+        model.fit(
+            X.iloc[train_idx], y.iloc[train_idx],
+            sample_weight=sw_fold,
+            eval_set=(X.iloc[eval_idx], y.iloc[eval_idx]),
+            use_best_model=True
         )
 
-        df.reset_index(inplace=True)
-        # Normalize column name to 'timestamp' for meta model compatibility
-        if "index" in df.columns and "timestamp" not in df.columns:
-            df = df.rename(columns={"index": "timestamp"})
-        df["model"] = "catboost"
+        probs = model.predict_proba(X.iloc[eval_idx])
+        oof_probs[eval_idx] = probs
+        models.append(model)
+        
+        model.save_model(f"{model_dir}/catboost_fold_{fold}.cbm")
 
-        out = f"data/processed/{symbol}/{interval}/soft_preds"
-        os.makedirs(out, exist_ok=True)
-        df.to_parquet(os.path.join(out, "catboost_oof.parquet"), index=False)
-        logging.info(f"✅ Saved gated OOF probabilities to {out}/catboost_oof.parquet")
+    logging.info(f"\n--- 💯 Single-Model CatBoost OOF Results ---")
+    
+    # We only care about evaluation indices where we actually generated predictions
+    eval_indices = np.concatenate([va_idx for _, va_idx in splits])
+    eval_indices = np.sort(eval_indices)
+    
+    final_probs = oof_probs[eval_indices]
+    final_targets = y.iloc[eval_indices].values
+    
+    preds_class = np.argmax(final_probs, axis=1)
+    logging.info(f"Test Accuracy: {accuracy_score(final_targets, preds_class):.4f}")
+    logging.info(f"LogLoss: {log_loss(final_targets, final_probs, labels=[0, 1, 2]):.4f}")
+    logging.info(f"F1 Score: {f1_score(final_targets, preds_class, average='macro'):.4f}")
+    logging.info(f"\n{classification_report(final_targets, preds_class)}")
 
-    logging.info("DONE")
+    df = pd.DataFrame(
+        final_probs,
+        columns=["prob_down", "prob_neutral", "prob_up"],
+        index=X.iloc[eval_indices].index
+    )
 
-# ================= MAIN =================
+    df.sort_index(inplace=True)
+    df.reset_index(inplace=True)
+    if "index" in df.columns and "timestamp" not in df.columns:
+        df = df.rename(columns={"index": "timestamp"})
+    df["model"] = "catboost"
+    
+    logging.info(f"Is Chronologically Sorted: {df['timestamp'].is_monotonic_increasing}")
+
+    out = f"data/processed/{symbol}/{interval}/soft_preds"
+    os.makedirs(out, exist_ok=True)
+    df.to_parquet(os.path.join(out, "catboost_oof.parquet"), index=False)
+    logging.info(f"✅ Saved gated OOF probabilities to {out}/catboost_oof.parquet")
+
 if __name__=="__main__":
     import argparse
     p=argparse.ArgumentParser()
-    p.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
+    p.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     p.add_argument("--interval", default="15m")
-    p.add_argument("--trials", type=int, default=8)
+    p.add_argument("--trials", type=int, default=15)
     p.add_argument("--splits", type=int, default=3)
     a=p.parse_args()
 
     for s in a.symbols:
         train_catboost_final(s, a.interval, n_trials=a.trials, n_splits=a.splits)
-

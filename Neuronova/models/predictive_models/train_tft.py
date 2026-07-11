@@ -26,7 +26,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, Dataset
 from sklearn.metrics import accuracy_score, classification_report, log_loss, f1_score
 from sklearn.utils.class_weight import compute_sample_weight
 import optuna
@@ -36,6 +36,12 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
+
+from models.predictive_models.deep_utils import (
+    FocalLoss, AsymmetricFocalLoss, SequenceDataset, get_purged_cv_splits, create_sequences,
+    make_loaders, make_class_weights, load_and_fuse_features,
+    get_warmup_cosine_scheduler, tta_predict,
+)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
@@ -89,17 +95,20 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=40):
 # ============================================================
 
 class SequenceDataset(Dataset):
-    def __init__(self, X, y=None):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        self.y = torch.tensor(y, dtype=torch.long) if y is not None else None
+    def __init__(self, X, y=None, indices=None):
+        self.X = X
+        self.y = y
+        self.indices = indices if indices is not None else np.arange(len(X))
 
     def __len__(self):
-        return len(self.X)
+        return len(self.indices)
 
     def __getitem__(self, idx):
+        real_idx = self.indices[idx]
+        x_val = torch.as_tensor(self.X[real_idx], dtype=torch.float32)
         if self.y is not None:
-            return self.X[idx], self.y[idx]
-        return self.X[idx]
+            return x_val, torch.as_tensor(self.y[real_idx], dtype=torch.long)
+        return x_val
 
 
 def create_sequences(X, y, timestamps, seq_len):
@@ -169,6 +178,7 @@ class VariableSelectionNetwork(nn.Module):
         self.hidden_dim = hidden_dim
 
         # One GRN per input variable for individual processing
+        logging.info(f"VSN modules: {num_features} feature GRNs")
         self.feature_grns = nn.ModuleList([
             GatedResidualNetwork(1, hidden_dim, hidden_dim, dropout)
             for _ in range(num_features)
@@ -260,6 +270,9 @@ class TemporalFusionTransformer(nn.Module):
         dropout = params["dropout"]
         lstm_layers = params["lstm_layers"]
         num_classes = 3
+        
+        self.input_ln = nn.LayerNorm(input_dim)
+        self.input_drop = nn.Dropout(dropout)
 
         # 1. Variable Selection Network
         self.vsn = VariableSelectionNetwork(
@@ -310,6 +323,7 @@ class TemporalFusionTransformer(nn.Module):
         x: (batch, seq_len, input_dim)
         Returns: logits (batch, 3), attention_weights, feature_weights
         """
+        x = self.input_drop(self.input_ln(x))
         # 1. Variable Selection — dynamic feature pruning
         vsn_out, feature_weights = self.vsn(x)  # (B, T, H)
 
@@ -341,20 +355,17 @@ class TemporalFusionTransformer(nn.Module):
 #  TRAINING ENGINE
 # ============================================================
 
-def configure_trainer(model, params, X_tr, y_tr, X_va, y_va, class_weights_tensor):
-    train_dataset = SequenceDataset(X_tr, y_tr)
-    val_dataset = SequenceDataset(X_va, y_va)
-
-    sample_weight = compute_sample_weight("balanced", y_tr)
-    sampler = WeightedRandomSampler(sample_weight, len(sample_weight))
+def configure_trainer(model, params, X, y, train_idx, val_idx, class_weights_tensor):
+    train_dataset = SequenceDataset(X, y, train_idx)
+    val_dataset = SequenceDataset(X, y, val_idx)
 
     train_loader = DataLoader(
         train_dataset, batch_size=params["batch_size"],
-        sampler=sampler, num_workers=4, pin_memory=True
+        shuffle=True, num_workers=0, pin_memory=True
     )
     val_loader = DataLoader(
         val_dataset, batch_size=params["batch_size"] * 2,
-        shuffle=False, num_workers=4, pin_memory=True
+        shuffle=False, num_workers=0, pin_memory=True
     )
 
     optimizer = torch.optim.AdamW(
@@ -363,7 +374,10 @@ def configure_trainer(model, params, X_tr, y_tr, X_va, y_va, class_weights_tenso
     scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
         optimizer, T_0=10, T_mult=2, eta_min=1e-6
     )
-    criterion = nn.CrossEntropyLoss(weight=class_weights_tensor)
+    # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE, no focal down-weight),
+    # Long/Short get gamma_neg=4 (hard-example focus). neutral_weight=2.0 for selective boost.
+    # Replaces CrossEntropyLoss(weight=[1.0, 2.5, 1.0]) which was too blunt.
+    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=2.0)
     scaler = torch.amp.GradScaler('cuda')
 
     return train_loader, val_loader, optimizer, scheduler, criterion, scaler
@@ -416,6 +430,8 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
         val_preds = np.concatenate(val_preds)
         val_targets = np.concatenate(val_targets)
         acc = accuracy_score(val_targets, val_preds)
+        
+        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val Acc: {acc:.4f} | Wait: {wait}/{patience}")
 
         if val_loss < best_loss:
             best_loss = val_loss
@@ -425,6 +441,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
         else:
             wait += 1
             if wait >= patience:
+                logging.info(f"Early stopping triggered at epoch {epoch+1}")
                 break
 
     return best_model_state, best_acc, best_loss
@@ -434,10 +451,9 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
 #  MAIN TRAINING PIPELINE
 # ============================================================
 
-def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15, n_splits=4):
+def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=60, n_trials=15, n_splits=3):
     logging.info(f"\n🚀 Forging Temporal Fusion Transformer Organism for {symbol} {interval}")
 
-    # Load data — uses raw features (TFT's VSN handles its own feature selection)
     input_file = f"data/{symbol}/{interval}/labeled.parquet"
     if not os.path.exists(input_file):
         raise FileNotFoundError(f"❌ File not found: {input_file}")
@@ -446,47 +462,22 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
 
-    df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
-    df = df.sort_values("timestamp").reset_index(drop=True)
-
-    y_raw = df["target"].astype(int).values
-    timestamps = df["timestamp"].values
-
-    drop_cols = [
-        "label", "target", "target_3class", "target_binary", "future_return",
-        "tp_price", "sl_price", "tp_hit", "sl_hit",
-        "hit_both", "target_hit", "stop_hit",
-        "tp_return", "sl_return", "ehp",
-        "meta_action", "pnl", "conf_score", "tp", "sl",
-        "reward", "timestamp"
-    ]
-    X_df = df.drop(columns=[c for c in drop_cols if c in df.columns], errors="ignore")
-    X_df = X_df.select_dtypes(include=[np.number])  # remove bool/object columns
-    # Drop all-zero pad_* columns BEFORE StandardScaler (std=0 → NaN if not dropped)
-    pad_cols = [c for c in X_df.columns if c.startswith("pad_")]
-    X_df = X_df.drop(columns=pad_cols)
-    logging.info(f"Dropped {len(pad_cols)} zero-variance pad_* columns")
-
-    # Standardize features
-    from sklearn.preprocessing import StandardScaler
-    import joblib
-    scaler_feat = StandardScaler()
-    X_scaled = scaler_feat.fit_transform(X_df.values).astype(np.float32)
-
-    input_dim = X_scaled.shape[1]
-    logging.info(f"📊 Input: {len(X_scaled)} samples × {input_dim} features")
+    # ── SSL normalization + raw feature fusion (critical for accuracy) ──────
+    X_all, y_raw, timestamps_series, df_aligned = load_and_fuse_features(symbol, interval, df)
+    timestamps = timestamps_series.values
+    input_dim = X_all.shape[1]
+    logging.info(f"📊 Input: {len(X_all)} samples × {input_dim} fused features")
 
     # Create sequences
-    X_seq, y_seq, ts_seq = create_sequences(X_scaled, y_raw, timestamps, seq_len)
-    logging.info(f"📐 Generated {len(X_seq)} sequences of length {seq_len}")
+    X_seq, y_seq, ts_seq = create_sequences(X_all, y_raw, timestamps, seq_len)
+    X_seq = X_seq.astype(np.float32)
+    y_seq = y_seq.astype(np.int64)
+    
 
-    # Class weights
-    c_weights = compute_sample_weight("balanced", y_seq)
-    classes = np.unique(y_seq)
-    cw_dict = {c: np.mean(c_weights[y_seq == c]) for c in classes}
-    class_weights_t = torch.tensor(
-        [cw_dict.get(i, 1.0) for i in range(3)], dtype=torch.float32
-    ).to(device)
+    logging.info(f"📐 Generated sequences of length {seq_len}")
+
+    # ── Focal Loss replaces weighted CE ──────────────────────────────────────
+    class_weights_t = make_class_weights(y_seq, device)
 
     # === OPTUNA ARCHITECTURE SEARCH ===
     # Pre-slice data for HPO to drastically reduce search time while preserving distribution
@@ -503,8 +494,9 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
         trial_num = trial.number + 1
         print(f"\n🔬 Trial {trial_num}/{n_trials} started | {time.strftime('%H:%M:%S')}")
 
-        hidden_dim = trial.suggest_categorical("hidden_dim", [16, 32, 48])
-        num_heads = trial.suggest_categorical("num_heads", [1, 2])
+        # Wider search space — original [16,32,48] was too small for 111-dim input
+        hidden_dim = trial.suggest_categorical("hidden_dim", [32, 64, 96, 128])
+        num_heads = trial.suggest_categorical("num_heads", [1, 2, 4])
 
         # Ensure hidden_dim is divisible by num_heads
         if hidden_dim % num_heads != 0:
@@ -514,38 +506,53 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
             "hidden_dim": hidden_dim,
             "num_heads": num_heads,
             "lstm_layers": 1,  # Force 1 layer for 2x speedup in sequence passing
-            "dropout": trial.suggest_float("dropout", 0.1, 0.4),
+            "dropout": trial.suggest_float("dropout", 0.3, 0.6),
             "lr": trial.suggest_float("lr", 1e-4, 5e-3, log=True),
             "batch_size": trial.suggest_categorical("batch_size", [128, 256, 512]),
-            "weight_decay": trial.suggest_float("weight_decay", 1e-5, 1e-2, log=True),
+            "weight_decay": trial.suggest_float("weight_decay", 1e-3, 1e-1, log=True),
         }
 
         # Fast hold-out search (1 split instead of 3) to cut HPO time by ~66%
         splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=seq_len + 20)
         cv_scores = []
 
-        for fold_idx, (tr_idx, va_idx) in enumerate(splits):
-            fold_start = time.time()
-            X_tr, y_tr = X_seq_hpo[tr_idx], y_seq_hpo[tr_idx]
-            X_va, y_va = X_seq_hpo[va_idx], y_seq_hpo[va_idx]
+        try:
+            for fold_idx, (tr_idx, va_idx) in enumerate(splits):
+                import gc
+                gc.collect()
+                torch.cuda.empty_cache()
+                fold_start = time.time()
 
-            model = TemporalFusionTransformer(input_dim, params).to(device)
-            tl, vl, opt, sched, crit, sc = configure_trainer(
-                model, params, X_tr, y_tr, X_va, y_va, class_weights_t
-            )
+                model = TemporalFusionTransformer(input_dim, params).to(device)
+                tl, vl, opt, sched, crit, sc = configure_trainer(
+                    model, params, X_seq_hpo, y_seq_hpo, tr_idx, va_idx, class_weights_t
+                )
+                # Add warmup scheduler on top
+                warmup_sched = get_warmup_cosine_scheduler(opt, len(tl), len(tl) * 12)
 
-            _, best_acc, _ = run_training(
-                model, tl, vl, opt, sched, crit, sc,
-                epochs=8, patience=2
-            )
-            cv_scores.append(best_acc)
-            fold_time = time.time() - fold_start
-            print(f"  ├─ Search Fold {fold_idx + 1}/{len(splits)} | Acc: {best_acc:.4f} | ⏱️ {fold_time:.1f}s")
+                _, best_acc, _ = run_training(
+                    model, tl, vl, opt, sched, crit, sc,
+                    epochs=12, patience=4
+                )
+                cv_scores.append(best_acc)
+                fold_time = time.time() - fold_start
+                print(f"  ├─ Search Fold {fold_idx + 1}/{len(splits)} | Acc: {best_acc:.4f} | ⏱️ {fold_time:.1f}s")
+                
+                del model, tl, vl, opt, sched, crit, sc
+                torch.cuda.empty_cache()
+                import gc; gc.collect()
 
-        mean_acc = np.mean(cv_scores)
-        trial_time = time.time() - t0
-        print(f"  └─ Trial {trial_num} done | Mean Acc: {mean_acc:.4f} | ⏱️ {trial_time:.1f}s")
-        return mean_acc
+            mean_acc = np.mean(cv_scores)
+            trial_time = time.time() - t0
+            print(f"  └─ Trial {trial_num} done | Mean Acc: {mean_acc:.4f} | ⏱️ {trial_time:.1f}s")
+            return mean_acc
+        except Exception as e:
+            if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
+                logging.warning(f"OOM with batch_size {params['batch_size']}, pruning trial.")
+                torch.cuda.empty_cache()
+                import gc; gc.collect()
+                raise optuna.TrialPruned()
+            raise e
 
     logging.info(f"Starting TFT Architecture Search | {n_trials} trials × 1 search fold...")
     study = optuna.create_study(direction="maximize")
@@ -577,48 +584,43 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
     oof_probs = np.zeros((len(X_seq), 3))
 
     for fold, (tr_idx, va_idx) in enumerate(splits):
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
         fold_start = time.time()
         print(f"\n📂 Final Fold {fold + 1}/{n_splits} | {time.strftime('%H:%M:%S')}")
 
-        X_tr, y_tr = X_seq[tr_idx], y_seq[tr_idx]
-        X_va, y_va = X_seq[va_idx], y_seq[va_idx]
-
         model = TemporalFusionTransformer(input_dim, best_params).to(device)
         tl, vl, opt, sched, crit, sc = configure_trainer(
-            model, best_params, X_tr, y_tr, X_va, y_va, class_weights_t
+            model, best_params, X_seq, y_seq, tr_idx, va_idx, class_weights_t
         )
 
         logging.info(f"Training TFT Fold {fold + 1}/{n_splits}...")
         best_state, best_acc, best_loss = run_training(
             model, tl, vl, opt, sched, crit, sc,
-            epochs=20, patience=4
+            epochs=60, patience=10  # was 20/4 — too short to converge
         )
 
         model.load_state_dict(best_state)
         torch.save(best_state, f"{models_dir}/tft_fold_{fold}.pt")
 
-        # OOF Predictions
+        # OOF Predictions with TTA (5 augmented passes averaged)
         model.eval()
-        fold_probs = []
-        with torch.no_grad():
-            for xb, _ in vl:
-                xb = xb.to(device)
-                with torch.amp.autocast('cuda'):
-                    logits = model(xb)
-                fold_probs.append(torch.softmax(logits, dim=1).cpu().numpy())
-        fold_probs = np.concatenate(fold_probs)
+        fold_probs = tta_predict(model, vl, device, n_aug=4)
         oof_probs[va_idx] = fold_probs
 
         fold_time = time.time() - fold_start
-        fold_f1 = f1_score(y_va, np.argmax(fold_probs, axis=1), average='macro')
+        fold_f1 = f1_score(y_seq[va_idx], np.argmax(fold_probs, axis=1), average='macro')
         print(f"  └─ Fold {fold + 1} done | Acc: {best_acc:.4f} | F1: {fold_f1:.4f} | Loss: {best_loss:.4f} | ⏱️ {fold_time:.1f}s")
+        
+        del model, tl, vl, opt, sched, crit, sc
+        torch.cuda.empty_cache()
+        import gc; gc.collect()
 
     logging.info(f"✅ TFT Ensemble Models saved to {models_dir}")
 
-    # Save StandardScaler for reproducible inference
-    scaler_path = f"{models_dir}/scaler.pkl"
-    joblib.dump(scaler_feat, scaler_path)
-    logging.info(f"✅ Saved feature scaler → {scaler_path}")
+    # Features are SSL encoded, so no scaler is saved.
+    logging.info(f"✅ Features are pre-encoded SSL representations.")
 
     # === ENSEMBLE EVALUATION ===
     eval_idx_all = np.concatenate([idx for _, idx in splits])
@@ -628,8 +630,16 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
 
     logging.info(f"\n--- 💯 TFT Deep Ensemble OOF Results ---")
     logging.info(f"Test Accuracy: {accuracy_score(y_true, preds):.4f}")
-    logging.info(f"LogLoss: {log_loss(y_true, probs):.4f}")
+    logging.info(f"LogLoss: {log_loss(y_true, probs, labels=[0, 1, 2]):.4f}")
     logging.info(f"F1 Score: {f1_score(y_true, preds, average='macro'):.4f}")
+    
+    # Calculate High-Conviction Accuracy
+    confidences = np.max(probs, axis=1)
+    high_conv_idx = confidences > 0.70
+    if np.sum(high_conv_idx) > 0:
+        hc_acc = accuracy_score(y_true[high_conv_idx], preds[high_conv_idx])
+        logging.info(f"🔥 High-Conviction Accuracy (>0.70 prob): {hc_acc:.4f} (on {np.sum(high_conv_idx)} trades)")
+        
     logging.info(f"\n{classification_report(y_true, preds, zero_division=0)}")
 
     # === SAVE OOF PREDICTIONS ===
@@ -648,11 +658,11 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=30, n_trials=15
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Train TFT Classification Organism")
-    parser.add_argument("--symbols", nargs="+", default=["SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--seq_len", type=int, default=30)
-    parser.add_argument("--trials", type=int, default=1, help="Optuna trials (15 = balanced for TFT)")
-    parser.add_argument("--splits", type=int, default=4, help="Purged CV folds (default 4)")
+    parser.add_argument("--seq_len", type=int, default=60, help="Sequence length (60=15h of 15m bars)")
+    parser.add_argument("--trials", type=int, default=8, help="Optuna trials")
+    parser.add_argument("--splits", type=int, default=3, help="Purged CV folds (3 = balanced for TFT speed)")
     args = parser.parse_args()
 
     for sym in args.symbols:

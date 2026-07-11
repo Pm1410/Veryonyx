@@ -107,10 +107,10 @@ def build_live_feature_row(exchange, symbol, council: SpecialistCouncil, interva
                 seq_tensor = seq_tensor[:, :, :expected_dim]
                 
             with torch.no_grad():
-                ssl_embedding = council.ssl_encoder(seq_tensor).squeeze(0)[-1].cpu().numpy()
+                ssl_embedding = council.ssl_encoder(seq_tensor).squeeze(0).cpu().numpy()
                 
-            for i, val in enumerate(ssl_embedding):
-                df_features[f"ssl_{i}"] = val
+            for i in range(128):
+                df_features[f"ssl_{i}"] = float(ssl_embedding[i]) if i < len(ssl_embedding) else 0.0
         except Exception as e:
             print(f"⚠️ SSL embedding generation failed: {e}. Padding with zeros.")
             for i in range(128):

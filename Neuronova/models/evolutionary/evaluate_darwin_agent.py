@@ -170,9 +170,11 @@ def enrich_metrics(metrics):
     if "actions" in metrics:
         actions_np = np.array(metrics["actions"], dtype=int)
         metrics["action_counts"] = {
-            "hold": int(np.sum(actions_np == 0)),
+            "hold_flat": int(np.sum(actions_np == 0)),
             "execute": int(np.sum(actions_np == 1)),
             "close": int(np.sum(actions_np == 2)),
+            "reduce": int(np.sum(actions_np == 3)),
+            "hold_pos": int(np.sum(actions_np == 4)),
         }
 
     return metrics
@@ -185,19 +187,21 @@ def evaluate_darwin_agent(config_path: str):
     agent_id = config.get("agent_id") or config.get("id") or f"agent_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     _log.info(f"📊 Evaluating agent: {agent_id}")
 
-    num_actions = config.get("agent", {}).get("num_actions", 3)
-    if num_actions != 3:
-        _log.warning(f"⚠️ WARNING: Agent {agent_id} has {num_actions} actions — expected 3 (0 = Sell, 1 = Hold, 2 = Buy)")
+    num_actions = config.get("agent", {}).get("num_actions", 5)
+    if num_actions != 5:
+        _log.warning(f"⚠️ WARNING: Agent {agent_id} has {num_actions} actions — expected 5")
 
     try:
         eval_cfg = config.get("eval", {})
-        symbols = eval_cfg.get("symbols", ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+        symbols = eval_cfg.get("symbols", ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "DOGEUSDT", "BNBUSDT"])
         interval = eval_cfg.get("interval", "15m")
         episodes = eval_cfg.get("episodes", 10)
         max_steps = eval_cfg.get("max_steps", None)
         reward_shaping = eval_cfg.get("reward_shaping", False)
 
         model_path = config.get("paths", {}).get("ppo_policy")
+        if model_path:
+            model_path = os.path.abspath(model_path)
         if not model_path or not os.path.isfile(model_path):
             _log.warning(f"⚠️ Skipping evaluation — model not found for {agent_id} at {model_path}")
             return {
@@ -217,6 +221,7 @@ def evaluate_darwin_agent(config_path: str):
             episodes=episodes,
             model_path=model_path,
             reward_shaping=reward_shaping,
+            max_steps=max_steps
         )
 
         metrics["agent_id"] = agent_id

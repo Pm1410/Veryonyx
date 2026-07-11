@@ -123,8 +123,7 @@ async def _state_broadcast_loop():
 async def _log_broadcast_loop():
     """Push new log lines to all connected WebSocket clients every 0.5 seconds."""
     print("[DEBUG] _log_broadcast_loop started!", flush=True)
-    # Track last-sent index per channel globally (simple approach: broadcast to all)
-    channel_idx: dict[str, int] = {ch: 0 for ch in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "Training", "Backtest"]}
+    channel_idx: dict[str, int] = {ch: 0 for ch in SYMBOLS + ["Training", "Backtest"]}
 
     while True:
         await asyncio.sleep(0.5)
@@ -176,7 +175,7 @@ async def websocket_endpoint(ws: WebSocket):
 
     # Send initial log buffers on connect
     try:
-        for channel in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "Training", "Backtest"]:
+        for channel in SYMBOLS + ["Training", "Backtest"]:
             recent = process_manager.get_recent_logs(channel, n=100)
             if recent:
                 await ws.send_text(json.dumps({
@@ -242,7 +241,7 @@ async def api_equity(symbol: str):
 @app.get("/api/logs/{channel}")
 async def api_logs(channel: str, n: int = 200):
     """Recent log lines for a channel."""
-    valid = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "Training", "Backtest"]
+    valid = SYMBOLS + ["Training", "Backtest"]
     if channel not in valid:
         return JSONResponse({"error": f"Unknown channel: {channel}"}, status_code=400)
     lines = process_manager.get_recent_logs(channel, n=n)

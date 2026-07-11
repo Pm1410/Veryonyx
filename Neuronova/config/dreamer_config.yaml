@@ -1,152 +1,150 @@
-# === Encoder (SSL Pretraining) ===
+data:
+  symbol_timeframes:
+    AVAXUSDT:
+    - 15m
+    BNBUSDT:
+    - 15m
+    BTCUSDT:
+    - 15m
+    DOGEUSDT:
+    - 15m
+    ETHUSDT:
+    - 15m
+    SOLUSDT:
+    - 15m
 encoder:
-  use_ssl_encoder: true
-  input_dim: 250
-  output_dim: 64
-  sequence_len: 30
   batch_size: 1024
   epochs: 40
+  input_dim: 250
   lr: 0.0003
   model_dim: 64
   nhead: 4
   num_layers: 2
-  path: models/trained/ssl  # Keep unchanged for per-symbol loading
-  paths:  # Add this section
+  output_dim: 96
+  path: models/trained/ssl
+  paths:
     BTCUSDT:
-      15m: "Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth"
+      15m: Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth
     ETHUSDT:
-      15m: "Neuronova/models/trained/ssl/ETHUSDT_15m_encoder.pth"
+      15m: Neuronova/models/trained/ssl/ETHUSDT_15m_encoder.pth
     SOLUSDT:
-      15m: "Neuronova/models/trained/ssl/SOLUSDT_15m_encoder.pth"
-
-# === World Model ===
-world_model:
-  path: models/trained/world_model
-  symbols:
-    - { symbol: BTCUSDT, timeframe: 15m }
-    - { symbol: ETHUSDT, timeframe: 15m }
-    - { symbol: SOLUSDT, timeframe: 15m }
-  latent_dim: 32
-  hidden_dim: 128
-  batch_size: 128
-  epochs: 40
-  lr: 0.0007
-
-# === PPO Training ===
-ppo:
-  bootstrap_real_only: false
-  batch_size: 512
-  epochs: 40
-  lr: 0.00025
-  clip_ratio: 0.18
-  gamma: 0.995
-  gae_lambda: 0.97
-  entropy_coef: 0.006
-  value_coef: 0.6
-  max_grad_norm: 0.5
-  symbols:
-    - BTCUSDT
-    - ETHUSDT
-    - SOLUSDT
-  intervals:
-    - 15m
+      15m: Neuronova/models/trained/ssl/SOLUSDT_15m_encoder.pth
+  sequence_len: 30
   use_ssl_encoder: true
-  policy_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth
-  value_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth
-
-# === Joint Training ===
+env:
+  action_space: 5
+  observation_dim: 96
+  raw_input_dim: 250
+  use_ssl_encoder: true
+hardware:
+  gpu_memory_gb: 8
+  gpu_model: NVIDIA RTX 4060
+  max_batch_size: 512
+  num_workers: 4
+  use_amp: true
+imagination:
+  enabled: true
+  horizon: 10
+  latent_dim: 32
+  output_path: data/imagined
+  rollouts_per_symbol: 1000
+  symbols:
+  - AVAXUSDT
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
+  - DOGEUSDT
+  - BNBUSDT
+  use_ssl_encoder: true
+  use_world_model: true
 joint:
   batch_size: 512
   epochs: 50
   lr: 0.0003
-
-# === Imagination (Latent Rollouts) ===
-imagination:
-  enabled: true             # set true only if you have rollout code ready
-  use_world_model: true
-  horizon: 10
-  rollouts_per_symbol: 1000
+paths:
+  agent_output_dir: models_trained
+  encoder_dir: models/trained/ssl
+  imagined_data: data/imagined
+  imagined_data_per_symbol:
+    AVAXUSDT:
+      15m: Neuronova/data/AVAXUSDT/15m/imagined_latents.csv
+    BTCUSDT:
+      15m: Neuronova/data/BTCUSDT/15m/imagined_latents.csv
+    ETHUSDT:
+      15m: Neuronova/data/ETHUSDT/15m/imagined_latents.csv
+    SOLUSDT:
+      15m: Neuronova/data/SOLUSDT/15m/imagined_latents.csv
+  logs: logs/
+  ppo_policy: Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth
+  ppo_policy_path: models_trained/optuna/ppo_policy.pth
+  ppo_value: Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth
+  ppo_value_path: models_trained/optuna/ppo_value.pth
+  real_data: data/live_rl_input
+  world_model_dir: models_trained/world_model
+ppo:
+  batch_size: 512
+  bootstrap_real_only: false
+  clip_ratio: 0.18
+  entropy_coef: 0.006
+  epochs: 50
+  gae_lambda: 0.97
+  gamma: 0.995
+  intervals:
+  - 15m
+  lr: 0.00025
+  max_grad_norm: 0.5
+  policy_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth
   symbols:
-    - BTCUSDT
-    - ETHUSDT
-    - SOLUSDT
-  output_path: data/imagined
-  latent_dim: 32
+  - AVAXUSDT
+  - BTCUSDT
+  - ETHUSDT
+  - SOLUSDT
+  - DOGEUSDT
+  - BNBUSDT
   use_ssl_encoder: true
-
-# === Environment ===
-env:
-  raw_input_dim: 250
-  use_ssl_encoder: true
-  observation_dim: 64
-  action_space: 3
-
-# === Reward Shaper ===
+  value_coef: 0.6
+  value_path: models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth
 reward_shaper:
   alpha: 1.0
-  beta: 0.01          # small entropy bonus
-  gamma: 1.0
-  use_entropy_bonus: true
-  use_scalar_shaping: false  # important! you're using shape() not __call__()
-  hold_penalty: -0.0003
-  hold_bonus: 0.001
-  hold_threshold: 0.0015
+  beta: 0.01
   confidence_weight: 0.35
-
-  introspect: true
-
-# === Paths ===
-paths:
-  real_data: data/live_rl_input
-  imagined_data: data/imagined
-  logs: logs/
-  agent_output_dir: models_trained
-  world_model_dir: models_trained/world_model
-  encoder_dir: models/trained/ssl
-  ppo_policy_path: models_trained/optuna/ppo_policy.pth
-  ppo_value_path: models_trained/optuna/ppo_value.pth
-
-  ppo_policy: "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_policy.pth"
-  ppo_value: "Neuronova/models/trained/Assets/Global/Reinforcement Learning/dreamer_ppo/dreamer_ppo_value.pth"
-  imagined_data_per_symbol:
-    BTCUSDT:
-      15m: "Neuronova/data/BTCUSDT/15m/imagined_latents.csv"
-    ETHUSDT:
-      15m: "Neuronova/data/ETHUSDT/15m/imagined_latents.csv"
-    SOLUSDT:
-      15m: "Neuronova/data/SOLUSDT/15m/imagined_latents.csv"
-    # Add other symbols/timeframes as needed
-
-
-
-# === Hardware ===
-hardware:
-  gpu_model: NVIDIA RTX 4060
-  gpu_memory_gb: 8
-  use_amp: true
-  max_batch_size: 512
-  num_workers: 4
-
+  gamma: 1.0
+  hold_bonus: 0.001
+  hold_penalty: -0.0003
+  hold_threshold: 0.0015
+  introspect: false
+  use_entropy_bonus: true
+  use_scalar_shaping: false
 reward_weights:
   alpha: 1.0
   beta: 0.005
-  gamma: 1.0
-  confidence_weight: 0.25
-  min_confidence_threshold: 0.55
-  hold_penalty: -0.002
-  hold_bonus: 0.001
-  hold_threshold: 0.003
-  reward_scale: 0.00001
   clip_rewards: true
+  confidence_weight: 0.25
+  gamma: 1.0
+  hold_bonus: 0.001
+  hold_penalty: -0.002
+  hold_threshold: 0.003
+  min_confidence_threshold: 0.55
   reward_clip_value: 10.0
-
+  reward_scale: 1.0e-05
 use_existing_reward: false
-
-data:
-  symbol_timeframes:
-    BTCUSDT:
-      - 15m
-    ETHUSDT:
-      - 15m
-    SOLUSDT:
-      - 15m
+world_model:
+  batch_size: 128
+  epochs: 40
+  hidden_dim: 128
+  latent_dim: 32
+  lr: 0.0007
+  path: models/trained/world_model
+  symbols:
+  - symbol: AVAXUSDT
+    timeframe: 15m
+  - symbol: BTCUSDT
+    timeframe: 15m
+  - symbol: ETHUSDT
+    timeframe: 15m
+  - symbol: SOLUSDT
+    timeframe: 15m
+  - symbol: DOGEUSDT
+    timeframe: 15m
+  - symbol: BNBUSDT
+    timeframe: 15m

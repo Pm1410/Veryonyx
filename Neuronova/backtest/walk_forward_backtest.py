@@ -22,7 +22,7 @@ os.chdir(PROJECT_ROOT)
 from Neuronova.models.reinforcement_learning.simulate_rl_env import MultiTFMultiSymbolEnv
 from Neuronova.models.train_meta_model import load_and_merge_data
 
-def run_walk_forward_backtest(symbol="SOLUSDT", interval="15m"):
+def run_walk_forward_backtest(symbol="BTCUSDT", interval="15m"):
     logger.info(f"🚀 Starting Walk-Forward Backtest for {symbol} ({interval})...")
     
     # 1. Load merged features and targets

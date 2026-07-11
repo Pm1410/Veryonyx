@@ -3,11 +3,7 @@ agent_path: Neuronova/models_trained/dreamer_000027
 agent_type: dreamer
 data:
   symbol_timeframes:
-    BTCUSDT:
-    - 15m
     ETHUSDT:
-    - 15m
-    SOLUSDT:
     - 15m
 device: cuda
 encoder:
@@ -17,41 +13,33 @@ encoder:
   num_layers: 2
   output_dim: 22
   paths:
-    BTCUSDT:
-      15m: Neuronova/models/trained/ssl/BTCUSDT_15m_encoder.pth
     ETHUSDT:
       15m: Neuronova/models/trained/ssl/ETHUSDT_15m_encoder.pth
-    SOLUSDT:
-      15m: Neuronova/models/trained/ssl/SOLUSDT_15m_encoder.pth
   sequence_len: 30
   use_ssl_encoder: true
 env:
   fee: 0.001
-  hold_penalty: -0.0021249185813590034
+  hold_penalty: -0.001401931447002775
   initial_balance: 1000.0
   observation_dim: 22
-  sl_pct: 0.005925250840061137
+  sl_pct: 0.0025843131089850445
   slippage: 0.001
-  tp_pct: 0.015652396550706518
+  tp_pct: 0.014758527425580112
   use_ssl_encoder: true
 epochs: 15
 eval:
   episodes: 10
   max_steps: 5000
-gamma: 0.9650000000000003
-hidden_size: 320
-lr: 0.0001659238544991248
+gamma: 0.9650000000000007
+hidden_size: 256
+lr: 0.00016202365518906258
 path: Neuronova/models_trained/dreamer_000027
 paths:
   eval: Neuronova/models_trained/dreamer_000027/eval_results.csv
   imagined_data: Neuronova/data
   imagined_data_per_symbol:
-    BTCUSDT:
-      15m: Neuronova/data/BTCUSDT/15m/imagined_latents.csv
     ETHUSDT:
       15m: Neuronova/data/ETHUSDT/15m/imagined_latents.csv
-    SOLUSDT:
-      15m: Neuronova/data/SOLUSDT/15m/imagined_latents.csv
   logs: Neuronova/models_trained/logs
   model: Neuronova/models_trained/dreamer_000027/dreamer_model.pth
   model_dir: Neuronova/models_trained/dreamer_000027
@@ -61,19 +49,17 @@ paths:
 ppo:
   batch_size: 256
   epochs: 15
-  lr: 0.0001659238544991248
+  lr: 0.00016202365518906258
   policy_path: Neuronova/Neuronova/models_trained/dreamer_000027/ppo_policy.pth
   symbols:
-  - BTCUSDT
   - ETHUSDT
-  - SOLUSDT
   value_path: Neuronova/Neuronova/models_trained/dreamer_000027/ppo_value.pth
 regime_weighting: true
 reward_shaper:
-  alpha: 1.24
-  beta: 0.041
+  alpha: 1.46
+  beta: 0.045
   entropy_type: squared
-  gamma: 0.73
+  gamma: 0.94
   introspect: false
   use_custom_metric: true
   use_entropy_bonus: true

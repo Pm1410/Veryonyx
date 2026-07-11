@@ -53,7 +53,13 @@ TRADE_LOG_FIELDS = [
     "winrate"
 ]
 
-LOG_DIR = os.path.join("Neuronova", "logs", "paper_trades")
+# Use an absolute path anchored to this file's location so the log directory
+# resolves correctly regardless of CWD or how the runner process is launched.
+# This file lives at: <project_root>/Neuronova/utils/paper_trade_logger.py
+# So PROJECT_ROOT = two levels up, and LOG_DIR = PROJECT_ROOT/Neuronova/logs/paper_trades
+_HERE = os.path.dirname(os.path.abspath(__file__))          # …/Neuronova/utils
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(_HERE))     # …/Veryonyx
+LOG_DIR = os.path.join(_PROJECT_ROOT, "Neuronova", "logs", "paper_trades")
 
 
 def log_trade(trade: Dict[str, Any], symbol: str) -> str:

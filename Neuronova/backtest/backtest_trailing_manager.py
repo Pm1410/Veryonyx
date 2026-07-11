@@ -174,7 +174,14 @@ def rr_gate(tp_pct, sl_pct, min_rr=2.0, fee_per_side=0.00075):
     return True, rr
 
 def compute_tpsl(features, direction, price, symbol: str = None, interval: str = "15m"):
-    atr = features.get("atr_14_15m", features.get("current_atr", price * 0.01))
+    # Try different possible ATR column names or keys
+    atr = features.get("atr_14")
+    if atr is None or pd.isna(atr):
+        atr = features.get("atr_14_15m")
+    if atr is None or pd.isna(atr):
+        atr = features.get("current_atr")
+    if atr is None or pd.isna(atr):
+        atr = price * 0.01
     regime = features.get("latent_regime", 1)
     
     # Layer 1: ATR baseline — per-symbol if config available

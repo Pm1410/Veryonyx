@@ -25,7 +25,7 @@ class MultiTFMultiSymbolEnv(gym.Env):
     def __init__(self, df_dict: dict, initial_balance: float = 10000.0,
                  fee: float = 0.0012, tp_pct: float = 0.030, sl_pct: float = 0.014,
                  max_position_pct: float = 0.50, use_encoder: bool = False,
-                 encoder=None, device="cpu", **kwargs):
+                 encoder=None, device="cpu", max_steps: int = None, **kwargs):
         super().__init__()
         self.df_dict = df_dict
         self.symbols = list(self.df_dict.keys())
@@ -38,20 +38,33 @@ class MultiTFMultiSymbolEnv(gym.Env):
         self.sl_pct = sl_pct
         self.max_position_pct = max_position_pct
         self.bypass_ppo = kwargs.get("bypass_ppo", True)
+        self.max_steps = max_steps
+        self.current_step = 0
 
-        # 16-feature observation space
-        self.agent_obs_dim = 16
+        # 108-feature observation space (96 SSL + 12 Env State)
+        self.agent_obs_dim = 108
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(self.agent_obs_dim,), dtype=np.float32
         )
 
         # 5-tier action space
-        # 0=HOLD, 1=EXECUTE KING SIGNAL, 2=CLOSE, 3=REDUCE, 4=HOLD-IN-POSITION
+        # 0=DO NOTHING, 1=ENTER LONG, 2=ENTER SHORT, 3=CLOSE POSITION, 4=REDUCE POSITION
         self.action_space = spaces.Discrete(5)
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
-        self.indices = {k: 0 for k in self.symbols}
+        if seed is not None:
+            np.random.seed(seed)
+            
+        self.indices = {}
+        for k in self.symbols:
+            max_idx = len(self.df_dict[k][self.timeframes[0]]) - 1
+            if self.max_steps and max_idx > self.max_steps:
+                self.indices[k] = np.random.randint(0, max_idx - self.max_steps)
+            else:
+                self.indices[k] = 0
+                
+        self.current_step = 0
         self.balance = self.initial_balance
         self.equity = self.initial_balance
         self.positions = {k: 0 for k in self.symbols}   # -1, 0, 1
@@ -69,30 +82,14 @@ class MultiTFMultiSymbolEnv(gym.Env):
         obs = self._get_observation(self.symbols[0])
         return obs, {}
 
-    def _get_king_signal(self, row):
-        """Derive King's directional signal from Meta-King probabilities.
-        King says direction; RL decides whether to execute."""
-        p_up = float(row.get("prob_up", 0.33))
-        p_dn = float(row.get("prob_down", 0.33))
-        p_nt = float(row.get("prob_neutral", 0.33))
-        conf = max(p_up, p_dn, p_nt)
-
-        if p_up > p_dn and p_up > p_nt:
-            signal = 1    # King says LONG
-        elif p_dn > p_up and p_dn > p_nt:
-            signal = -1   # King says SHORT
-        else:
-            signal = 0    # King says NEUTRAL
-
-        return signal, conf, p_up, p_dn, p_nt
-
     def _get_observation(self, sym):
         idx = self.indices[sym]
         df = self.df_dict[sym][self.timeframes[0]]
         idx = min(idx, len(df) - 1)
         row = df.iloc[idx]
 
-        signal, conf, p_up, p_dn, p_nt = self._get_king_signal(row)
+        # Extract 96 SSL features
+        ssl_feats = [float(row.get(f"feat_{i}", 0.0)) for i in range(96)]
 
         # Account state
         pos = float(self.positions[sym])
@@ -115,12 +112,13 @@ class MultiTFMultiSymbolEnv(gym.Env):
         # Dreamer EV gate signal
         imagined_pnl = float(row.get("imagined_pnl", 0.0))
 
-        obs = np.array([
-            p_up, p_nt, p_dn, conf,                                          # King's forecast
+        env_state = [
             pos, unrealized_pnl, avail_cap, float(self.consec_losses),        # Account
             atr, regime, float(self.hours_in_trade[sym]), self.fee, funding,   # Market/cost
             margin_usage, drawdown, imagined_pnl                              # Risk + Dreamer
-        ], dtype=np.float32)
+        ]
+
+        obs = np.array(ssl_feats + env_state, dtype=np.float32)
 
         return obs
 
@@ -136,64 +134,9 @@ class MultiTFMultiSymbolEnv(gym.Env):
         trade_executed = False
         pnl = 0.0
 
-        # King's signal
-        signal, conf, p_up, p_dn, p_nt = self._get_king_signal(row)
-
         # Trailing Exit Manager Logic
         if self.bypass_ppo:
-            regime = int(row.get("regime_state", 1.0))
-            
-            # Update trailing max price reached
-            if pos == 1:
-                if current_price > self.max_prices_reached[sym]:
-                    self.max_prices_reached[sym] = current_price
-            elif pos == -1:
-                if current_price < self.max_prices_reached[sym] or self.max_prices_reached[sym] == 0:
-                    self.max_prices_reached[sym] = current_price
-            
-            # Check exit conditions
-            trailing_sl = False
-            if pos == 1:
-                if current_price <= self.max_prices_reached[sym] * (1 - self.sl_pct * 0.80):
-                    trailing_sl = True
-            elif pos == -1:
-                if current_price >= self.max_prices_reached[sym] * (1 + self.sl_pct * 0.80):
-                    trailing_sl = True
-
-            # Breakeven Stop Check
-            breakeven_hit = False
-            if pos == 1 and self.has_reduced[sym]:
-                if current_price <= self.entry_prices[sym]:
-                    breakeven_hit = True
-            elif pos == -1 and self.has_reduced[sym]:
-                if current_price >= self.entry_prices[sym]:
-                    breakeven_hit = True
-
-            regime_shift = (pos != 0 and regime != self.entry_regimes[sym])
-            signal_flip = (pos != 0 and signal != 0 and signal != pos and conf >= 0.50)
-            time_stop = (pos != 0 and self.hours_in_trade[sym] >= 24.0)
-
-            # Move in favor for reduction
-            favor_move = False
-            if pos == 1:
-                favor_move = (current_price - self.entry_prices[sym]) / self.entry_prices[sym] >= (self.tp_pct * 0.5)
-            elif pos == -1:
-                favor_move = (self.entry_prices[sym] - current_price) / self.entry_prices[sym] >= (self.tp_pct * 0.5)
-
-            if pos == 0:
-                self.candles_since_last_close[sym] += 1
-                threshold = 0.75 if regime == 0 else (0.65 if regime == 1 else 0.70)
-                if signal != 0 and conf >= threshold and self.candles_since_last_close[sym] >= 6:
-                    act = 1
-                else:
-                    act = 0
-            else:
-                if trailing_sl or breakeven_hit or regime_shift or signal_flip or time_stop:
-                    act = 2
-                elif favor_move and not self.has_reduced[sym]:
-                    act = 3
-                else:
-                    act = 4
+            act = 0 # Deprecated, Darwin is independent now.
         else:
             if isinstance(action, dict):
                 if sym in action:
@@ -242,24 +185,27 @@ class MultiTFMultiSymbolEnv(gym.Env):
             
             # Action Masking: Force logical consistency
             if pos == 0:
-                if act in [2, 3, 4]: 
-                    act = 0  # Cannot close/reduce/hold-in-pos if flat
+                if act in [3, 4]: 
+                    act = 0  # Cannot close/reduce if flat
             else:
-                if act in [0, 1]:
-                    act = 4  # Cannot open/hold-flat if already in position
+                if act in [1, 2]:
+                    act = 0  # Cannot open if already in position
 
             if act == 1 and pos == 0:
-                # EXECUTE KING'S SIGNAL
-                if signal != 0:
-                    self._open_position(sym, signal, row, current_price)
+                # ENTER LONG
+                self._open_position(sym, 1, row, current_price)
 
-            elif act == 2 and pos != 0:
+            elif act == 2 and pos == 0:
+                # ENTER SHORT
+                self._open_position(sym, -1, row, current_price)
+
+            elif act == 3 and pos != 0:
                 # CLOSE POSITION
                 pnl_pct = pos * (current_price - self.entry_prices[sym]) / self.entry_prices[sym]
                 trade_executed = True
                 trade_profit = self._close_position(sym, pnl_pct)
 
-            elif act == 3 and pos != 0:
+            elif act == 4 and pos != 0:
                 # REDUCE 50%
                 pnl_pct = pos * (current_price - self.entry_prices[sym]) / self.entry_prices[sym]
                 if self.position_sizes[sym] < (self.initial_balance * 0.05):
@@ -298,22 +244,23 @@ class MultiTFMultiSymbolEnv(gym.Env):
             # Big wins get amplified, losses get standard penalty
             if trade_profit > 0:
                 reward = (trade_profit / self.initial_balance) * 100.0  # e.g., $100 profit -> +1.0 reward
-                if conf > 0.70:
-                    reward *= 2.0  # Double bonus for high-conviction winners
             else:
                 reward = (trade_profit / self.initial_balance) * 50.0  # e.g., $100 loss -> -0.5 reward
 
         else:
-            # OPPORTUNITY COST: penalize holding when King had a strong directional signal
-            # This teaches the agent to TRADE when King is confident, not sit idle
-            if pos == 0 and signal != 0 and conf >= 0.55:
-                reward = -0.001 * conf  # Missed opportunity penalty scales with confidence
+            # OPPORTUNITY COST: penalize holding flat to encourage finding trades
+            if pos == 0:
+                reward = -0.0001
             else:
-                reward = 0.0  # Neutral for everything else
+                reward = 0.0
 
         # Advance
         self.indices[sym] += 1
+        self.current_step += 1
+        
         done = self.indices[sym] >= len(df) - 1
+        if self.max_steps and self.current_step >= self.max_steps:
+            done = True
 
         obs = self._get_observation(sym)
         info = {
@@ -331,8 +278,8 @@ class MultiTFMultiSymbolEnv(gym.Env):
         self.max_prices_reached[sym] = current_price
         self.has_reduced[sym] = False
 
-        # Aggressive Kelly Criterion position sizing
-        p_win = float(row.get("prob_up" if direction == 1 else "prob_down", 0.5))
+        # Fixed Kelly Criterion position sizing since Darwin acts independently
+        p_win = 0.55
         rr = self.tp_pct / self.sl_pct if self.sl_pct > 0 else 3.0
         kelly = (p_win * rr - (1 - p_win)) / rr
         kelly_clipped = np.clip(kelly, 0.05, self.max_position_pct)  # Min 5%, max 50%

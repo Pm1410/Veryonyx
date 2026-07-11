@@ -124,7 +124,7 @@ def train_agent_from_config_object(config, agent_path, agent_id):
         config = patch_config_defaults(config, agent_path, agent_id)
         if isinstance(config.get("data"), str):
             imagined_path = config["data"]
-            symbols = config.get("symbols", ["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+            symbols = config.get("symbols", ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "DOGEUSDT", "BNBUSDT"])
             timeframes = config.get("symbol_timeframes", ["15m"])
             df_dict = {}
 

@@ -72,21 +72,20 @@ def train_offline_ppo():
     optimizer_value = torch.optim.Adam(value_net.parameters(), lr=LR)
 
     # Prepare complete offline transitions dataset
-    states_list = []
-    next_states_list = []
-    actions_list = []
-    rewards_list = []
+    env_data = []
 
     # Process each symbol & timeframe to build the offline transitions cache
     for symbol, timeframes in symbol_timeframes.items():
         for tf in timeframes:
             # 1. Load trained world model to decode transitions for reward shaping
-            wm_path = os.path.join(ROOT, config["world_model"].get("path", ""), f"{symbol}_{tf}_world_model.pth")
+            wm_path = os.path.join(ROOT, "models", "trained", "Assets", symbol, tf, "Reinforcement Learning", "world_model", f"{symbol}_{tf}_world_model.pth")
             if not os.path.exists(wm_path):
                 _log.warning(f"⚠️ Missing world model checkpoint: {wm_path}. Skipping {symbol}-{tf}.")
                 continue
 
-            world_model = WorldModel(input_dim=LATENT_DIM, latent_dim=LATENT_DIM, hidden_dim=HIDDEN_DIM).to(DEVICE)
+            USE_SSL_ENCODER = config.get("encoder", {}).get("use_ssl_encoder", False)
+            ENCODED_DIM = config.get("encoder", {}).get("output_dim", 128)
+            world_model = WorldModel(input_dim=ENCODED_DIM if USE_SSL_ENCODER else LATENT_DIM, latent_dim=LATENT_DIM, hidden_dim=HIDDEN_DIM).to(DEVICE)
             try:
                 world_model.load_state_dict(torch.load(wm_path, map_location=DEVICE))
                 world_model.eval()
@@ -99,25 +98,23 @@ def train_offline_ppo():
             shaper_config = config.get("reward_shaper", {})
             reward_shaper = RewardShaper(shaper_config, reward_config, symbol=symbol)
 
-            # 2. Ingest cached imagined latents CSV
+            # 2. Ingest cached imagined latents NPY/CSV
+            npy_path = os.path.join(ROOT, "data", symbol, tf, "imagined_latents.npy")
             csv_path = os.path.join(ROOT, "data", symbol, tf, "imagined_latents.csv")
-            if not os.path.exists(csv_path):
-                _log.warning(f"⚠️ Missing imagined latents file: {csv_path}. Skipping {symbol}-{tf}.")
+            if os.path.exists(npy_path):
+                arr = np.load(npy_path).astype(np.float32)
+            elif os.path.exists(csv_path):
+                df = pd.read_csv(csv_path)
+                arr = df.values.astype(np.float32)
+            else:
+                _log.warning(f"⚠️ Missing imagined latents file: {npy_path}. Skipping {symbol}-{tf}.")
                 continue
 
-            df = pd.read_csv(csv_path)
             # Remove confidence column if present
-            arr = df.values.astype(np.float32)
             if arr.shape[1] == 129:
                 arr = arr[:, :-1]
             
             _log.info(f"Loaded imagined transitions: shape {arr.shape} for {symbol}-{tf}")
-            
-            # Construct offline transition sequences
-            # Since trajectories are rolling rollouts of size 10, we can construct transitions:
-            # state = arr[t], next_state = arr[t+1]
-            # action = cached behavior or policy action
-            num_transitions = len(arr) - 1
             
             # Batch process features through decoder to compute prices
             latents_t = torch.tensor(arr[:-1], dtype=torch.float32, device=DEVICE)
@@ -126,99 +123,109 @@ def train_offline_ppo():
             with torch.no_grad():
                 decoded_t = world_model.decode(latents_t)
                 decoded_tp1 = world_model.decode(latents_tp1)
-                # decoded_pair[:, 0] = close price of t, decoded_pair[:, 1] = close price of t+1
                 decoded_pairs = torch.stack([decoded_t[:, 0], decoded_tp1[:, 0]], dim=1)
 
-            # Build transition data
-            states_list.append(arr[:-1])
-            next_states_list.append(arr[1:])
+            env_data.append({
+                'latents_t': latents_t,
+                'latents_tp1': latents_tp1,
+                'decoded_pairs': decoded_pairs,
+                'shaper': reward_shaper
+            })
+
+    if not env_data:
+        _log.error("❌ No offline transition data loaded. Cannot train PPO.")
+        return
+
+    # 3. PPO Training Loop
+    OUTER_ITERATIONS = max(1, EPOCHS // 4)
+    PPO_EPOCHS = 4
+    
+    for outer in range(OUTER_ITERATIONS):
+        states_list = []
+        next_states_list = []
+        actions_list = []
+        rewards_list = []
+        old_log_probs_list = []
+
+        for data in env_data:
+            latents_t = data['latents_t']
+            latents_tp1 = data['latents_tp1']
+            decoded_pairs = data['decoded_pairs']
+            shaper = data['shaper']
             
-            # Action sampling for initial dataset population
             with torch.no_grad():
-                actions, _, _ = policy.sample_action(latents_t)
-                # Shape rewards
-                rewards = reward_shaper.shape(
+                logits = policy(latents_t)
+                dist = torch.distributions.Categorical(logits=logits)
+                actions = dist.sample()
+                old_log_probs = dist.log_prob(actions)
+                
+                rewards = shaper.shape(
                     latent=latents_t,
-                    action_logits=policy(latents_t),
+                    action_logits=logits,
                     next_latent=latents_tp1,
                     decoded=decoded_pairs
                 )
             
-            actions_list.append(actions.cpu().numpy())
-            rewards_list.append(rewards.cpu().numpy())
+            states_list.append(latents_t.cpu())
+            next_states_list.append(latents_tp1.cpu())
+            actions_list.append(actions.cpu())
+            rewards_list.append(rewards.cpu())
+            old_log_probs_list.append(old_log_probs.cpu())
+            
+        states_tensor = torch.cat(states_list, dim=0)
+        next_states_tensor = torch.cat(next_states_list, dim=0)
+        actions_tensor = torch.cat(actions_list, dim=0)
+        rewards_tensor = torch.cat(rewards_list, dim=0)
+        old_log_probs_tensor = torch.cat(old_log_probs_list, dim=0)
 
-    if not states_list:
-        _log.error("❌ No offline transition data loaded. Cannot train PPO.")
-        return
+        dataset = torch.utils.data.TensorDataset(states_tensor, next_states_tensor, actions_tensor, rewards_tensor, old_log_probs_tensor)
+        loader = torch.utils.data.DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
 
-    # Concatenate all datasets
-    states_all = np.concatenate(states_list, axis=0)
-    next_states_all = np.concatenate(next_states_list, axis=0)
-    actions_all = np.concatenate(actions_list, axis=0)
-    rewards_all = np.concatenate(rewards_list, axis=0)
+        for epoch in range(PPO_EPOCHS):
+            policy.train()
+            value_net.train()
+            
+            epoch_policy_loss = 0.0
+            epoch_value_loss = 0.0
 
-    _log.info(f"🚀 Total offline training samples assembled: {states_all.shape[0]}")
+            for batch_states, batch_next_states, batch_actions, batch_rewards, batch_old_log_probs in loader:
+                batch_states = batch_states.to(DEVICE)
+                batch_next_states = batch_next_states.to(DEVICE)
+                batch_actions = batch_actions.to(DEVICE)
+                batch_rewards = batch_rewards.to(DEVICE)
+                batch_old_log_probs = batch_old_log_probs.to(DEVICE)
 
-    # Convert to PyTorch Tensors
-    states_tensor = torch.tensor(states_all, dtype=torch.float32)
-    next_states_tensor = torch.tensor(next_states_all, dtype=torch.float32)
-    actions_tensor = torch.tensor(actions_all, dtype=torch.long)
-    rewards_tensor = torch.tensor(rewards_all, dtype=torch.float32)
+                with torch.no_grad():
+                    values = value_net(batch_states)
+                    next_values = value_net(batch_next_states)
+                    targets = batch_rewards + GAMMA * next_values
+                    advantages = targets - values
+                    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
-    dataset = torch.utils.data.TensorDataset(states_tensor, next_states_tensor, actions_tensor, rewards_tensor)
-    loader = torch.utils.data.DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+                logits = policy(batch_states)
+                dist = torch.distributions.Categorical(logits=logits)
+                new_log_probs = dist.log_prob(batch_actions)
+                entropy = dist.entropy()
 
-    # 3. Offline PPO Training Loop
-    for epoch in range(EPOCHS):
-        policy.train()
-        value_net.train()
-        
-        epoch_policy_loss = 0.0
-        epoch_value_loss = 0.0
+                ratio = torch.exp(new_log_probs - batch_old_log_probs)
+                surr1 = ratio * advantages
+                surr2 = torch.clamp(ratio, 1.0 - CLIP_RATIO, 1.0 + CLIP_RATIO) * advantages
 
-        for batch_states, batch_next_states, batch_actions, batch_rewards in loader:
-            batch_states = batch_states.to(DEVICE)
-            batch_next_states = batch_next_states.to(DEVICE)
-            batch_actions = batch_actions.to(DEVICE)
-            batch_rewards = batch_rewards.to(DEVICE)
+                policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy.mean()
+                value_loss = VALUE_COEF * F.mse_loss(value_net(batch_states), targets)
 
-            # Compute Value Targets & Advantages
-            with torch.no_grad():
-                values = value_net(batch_states)
-                next_values = value_net(batch_next_states)
-                # Temporal Difference targets
-                targets = batch_rewards + GAMMA * next_values
-                advantages = targets - values
-                advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+                optimizer_policy.zero_grad()
+                policy_loss.backward()
+                optimizer_policy.step()
 
-            # Evaluate actions under the current policy
-            logits = policy(batch_states)
-            dist = torch.distributions.Categorical(logits=logits)
-            new_log_probs = dist.log_prob(batch_actions)
-            entropy = dist.entropy()
+                optimizer_value.zero_grad()
+                value_loss.backward()
+                optimizer_value.step()
 
-            # For offline learning, since we don't have old log_probs stored, we can use 
-            # log probability ratio of the current gradient update iteration
-            ratio = torch.exp(new_log_probs - new_log_probs.detach())
-            surr1 = ratio * advantages
-            surr2 = torch.clamp(ratio, 1.0 - CLIP_RATIO, 1.0 + CLIP_RATIO) * advantages
+                epoch_policy_loss += policy_loss.item()
+                epoch_value_loss += value_loss.item()
 
-            policy_loss = -torch.min(surr1, surr2).mean() - ENTROPY_COEF * entropy.mean()
-            value_loss = VALUE_COEF * F.mse_loss(value_net(batch_states), targets)
-
-            # Backpropagation
-            optimizer_policy.zero_grad()
-            policy_loss.backward()
-            optimizer_policy.step()
-
-            optimizer_value.zero_grad()
-            value_loss.backward()
-            optimizer_value.step()
-
-            epoch_policy_loss += policy_loss.item()
-            epoch_value_loss += value_loss.item()
-
-        _log.info(f"🏋️ Epoch {epoch+1:02d}/{EPOCHS:02d} | Policy Loss: {epoch_policy_loss:.4f} | Value Loss: {epoch_value_loss:.4f}")
+            _log.info(f"🏋️ Iter {outer+1}/{OUTER_ITERATIONS} | Epoch {epoch+1}/{PPO_EPOCHS} | Pol Loss: {epoch_policy_loss:.4f} | Val Loss: {epoch_value_loss:.4f}")
 
     # 4. Save Trained Policy Weights
     torch.save(policy.state_dict(), policy_save_path)
@@ -275,9 +282,15 @@ def train_offline_ppo():
                             latent_dim=ENCODED_DIM,
                             device=DEVICE
                         )
+                        chk_input_dim = encoder.input_proj.in_features
+                        if obs_data.shape[1] > chk_input_dim:
+                            obs_data = obs_data[:, :chk_input_dim]
+                        elif obs_data.shape[1] < chk_input_dim:
+                            padding = np.zeros((obs_data.shape[0], chk_input_dim - obs_data.shape[1]), dtype=obs_data.dtype)
+                            obs_data = np.concatenate([obs_data, padding], axis=1)
 
                 # Load World Model
-                wm_path = os.path.join(ROOT, config["world_model"].get("path", ""), f"{symbol}_{tf}_world_model.pth")
+                wm_path = os.path.join(ROOT, "models", "trained", "Assets", symbol, tf, "Reinforcement Learning", "world_model", f"{symbol}_{tf}_world_model.pth")
                 if not os.path.exists(wm_path):
                     _log.warning(f"⚠️ World Model missing: {wm_path}. Skipping OOF.")
                     continue
@@ -310,9 +323,9 @@ def train_offline_ppo():
 
                 df_preds = pd.DataFrame({
                     "timestamp": aligned_timestamps,
-                    "prob_down": probs[:, 1],
-                    "prob_neutral": probs[:, 2],
-                    "prob_up": probs[:, 0],
+                    "prob_down": probs[:, 0], # 0 = SELL
+                    "prob_neutral": probs[:, 1], # 1 = HOLD
+                    "prob_up": probs[:, 2], # 2 = BUY
                     "model": "dreamer"
                 })
                 df_preds["timestamp"] = pd.to_datetime(df_preds["timestamp"])

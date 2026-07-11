@@ -11,7 +11,7 @@ from typing import Optional
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "AVAXUSDT", "DOGEUSDT"]
 
 # KPI thresholds from Phase 11 roadmap
 PF_THRESHOLDS = {"green": 1.10, "amber": 0.90}   # > green = green, > amber = amber, else red
@@ -35,7 +35,10 @@ import time
 _price_cache = {
     "BTCUSDT": 74000.0,
     "ETHUSDT": 2000.0,
-    "SOLUSDT": 80.0
+    "SOLUSDT": 80.0,
+    "BNBUSDT": 600.0,
+    "AVAXUSDT": 30.0,
+    "DOGEUSDT": 0.15
 }
 _exchange = None
 _thread_started = False
@@ -47,7 +50,7 @@ def _bg_price_updater():
         try:
             if _exchange is None:
                 _exchange = ccxt.bybit({'enableRateLimit': True})
-            tickers = _exchange.fetch_tickers(['BTCUSDT', 'ETHUSDT', 'SOLUSDT'])
+            tickers = _exchange.fetch_tickers(SYMBOLS)
             for sym in SYMBOLS:
                 val = None
                 for key in [sym, f"{sym[:3]}/{sym[3:]}:USDT", f"{sym[:3]}/{sym[3:]}"]:
@@ -94,7 +97,7 @@ def get_active_position(symbol: str) -> Optional[dict]:
             pos = data["position"]
         else:
             pos = data
-        if pos is None:
+        if not pos:
             return None
         
         # Enrich with live price & unrealized PnL
@@ -105,13 +108,18 @@ def get_active_position(symbol: str) -> Optional[dict]:
             direction = int(pos.get("direction", 1))
             size = float(pos.get("size", 0.0))
             
-            # PnL Pct = (current - entry)/entry * direction - fee*2
-            fee_pct = 0.00075 * 2
-            pnl_pct = ((live_price - entry_price) / entry_price) * direction - fee_pct
+            # Match runner's gross PnL for accurate TP/SL visual alignment
+            pnl_pct = ((live_price - entry_price) / entry_price) * direction
             pnl_usd = pnl_pct * entry_price * size
+            
+            # Net PnL (Gross PnL - 0.04% total fees for Maker)
+            net_pnl_pct = pnl_pct - 0.0004
+            net_pnl_usd = net_pnl_pct * entry_price * size
             
             pos["unrealized_pnl_pct"] = pnl_pct
             pos["unrealized_pnl_usd"] = pnl_usd
+            pos["unrealized_net_pnl_pct"] = net_pnl_pct
+            pos["unrealized_net_pnl_usd"] = net_pnl_usd
         else:
             pos["live_current_price"] = pos.get("current_price") or pos.get("entry_price")
             pos["unrealized_pnl_pct"] = pos.get("pnl_pct", 0.0)

@@ -20,13 +20,16 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
-# Import loading and simulation functions directly from backtest_king
-from backtest.backtest_king import load_king_predictions, load_prices, simulate
+from backtest.backtest_king import load_predictions, load_prices, simulate
+
+def load_king_predictions(symbol, interval, model="king_meta"):
+    return load_predictions(symbol, interval, model)
+
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 📊 %(levelname)s: %(message)s")
 
 
-def print_premium_table(results_df, sort_by, use_dynamic):
+def print_premium_table(results_df, sort_by, use_dynamic, model="king_meta"):
     """Prints a premium, perfectly aligned ASCII/Markdown table to console."""
     tp_label = "TP Mult" if use_dynamic else "TP %"
     sl_label = "SL Mult" if use_dynamic else "SL %"
@@ -49,7 +52,7 @@ def print_premium_table(results_df, sort_by, use_dynamic):
         sorted_df = results_df
         
     print("\n" + "═" * 125)
-    print(f" 👑 {'DYNAMIC ATR' if use_dynamic else 'STATIC'} SWEEP RESULTS (Sorted by: {sort_by.upper()})")
+    print(f" 👑 {model.upper()} {'DYNAMIC ATR' if use_dynamic else 'STATIC'} SWEEP RESULTS (Sorted by: {sort_by.upper()})")
     print("═" * 125)
     
     # Print headers with formatting
@@ -79,14 +82,34 @@ def print_premium_table(results_df, sort_by, use_dynamic):
     print("═" * 125 + "\n")
 
 
-def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dynamic, walk_forward):
+def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dynamic, walk_forward, model="king_meta"):
     all_results = []
     
     for symbol in symbols:
-        logging.info(f"🚀 Initializing sweep data loader for {symbol} [{interval}]...")
         try:
-            pred_df = load_king_predictions(symbol, interval)
+            pred_df = load_king_predictions(symbol, interval, model)
             price_df = load_prices(symbol, interval)
+            
+            # Load and calculate Veil-R metrics
+            metrics_path = f"data/{symbol}/metrics/metrics.parquet"
+            if os.path.exists(metrics_path):
+                metrics_df = pd.read_parquet(metrics_path)
+                if "timestamp" in metrics_df.columns:
+                    metrics_df = metrics_df.set_index("timestamp")
+                metrics_df.index = pd.to_datetime(metrics_df.index)
+                
+                # Calculate percentiles
+                price_df["vol_percentile_30h"] = price_df["volume"].rolling(120).rank(pct=True)
+                # Join open interest
+                price_df = price_df.join(metrics_df[["sum_open_interest"]], how="left").ffill()
+                oi = price_df["sum_open_interest"]
+                price_df["oi_delta_percentile_30h"] = oi.pct_change().rolling(120).rank(pct=True)
+                price_df = price_df.drop(columns=["sum_open_interest"])
+                logging.info(f"✅ Added Veil-R metrics for {symbol}")
+            else:
+                logging.warning(f"⚠️ Metrics file not found at {metrics_path}. Veil-R metrics will be filled with defaults.")
+                price_df["vol_percentile_30h"] = 1.0
+                price_df["oi_delta_percentile_30h"] = 0.0
         except Exception as e:
             logging.error(f"❌ Failed to load data for {symbol}: {e}")
             continue
@@ -97,10 +120,19 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
             logging.info(f"🚶 Walk-Forward Optimization enabled for {symbol}")
             train_size = 30 * 96 # 30 days
             test_size = 7 * 96   # 7 days
-            total_candles = len(pred_df)
-            
+
+            # ── FIX: Build a shared timeline from the INNER JOIN of pred and price ──
+            # pred_df and price_df start at different dates (pred starts ~1yr later).
+            # Slicing both by .iloc produces non-overlapping date ranges → 0 merged rows
+            # → 0 trades. Instead, compute shared timestamps once and slice via .loc.
+            shared_idx = pred_df.index.intersection(price_df.index)
+            shared_pred  = pred_df.loc[shared_idx].sort_index()
+            shared_price = price_df.loc[shared_idx].sort_index()
+            total_candles = len(shared_idx)
+            logging.info(f"📐 Shared timeline: {total_candles:,} rows ({shared_idx.min()} → {shared_idx.max()})")
+
             if total_candles < train_size + test_size:
-                logging.warning(f"⚠️ Not enough data for walk-forward on {symbol}. Need {train_size + test_size}, got {total_candles}.")
+                logging.warning(f"⚠️ Not enough shared data for walk-forward on {symbol}. Need {train_size + test_size}, got {total_candles}.")
                 continue
             
             all_test_returns = []
@@ -110,11 +142,12 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
                 train_end = start_idx + train_size
                 test_end = train_end + test_size
                 
-                train_pred = pred_df.iloc[start_idx:train_end]
-                train_price = price_df.iloc[start_idx:train_end]
+                # Slice both frames from the SAME shared index → guaranteed overlap
+                train_pred  = shared_pred.iloc[start_idx:train_end]
+                train_price = shared_price.iloc[start_idx:train_end]
                 
-                test_pred = pred_df.iloc[train_end:test_end]
-                test_price = price_df.iloc[train_end:test_end]
+                test_pred  = shared_pred.iloc[train_end:test_end]
+                test_price = shared_price.iloc[train_end:test_end]
                 
                 best_return = -9999
                 best_tp, best_sl = tp_range[0], sl_range[0]
@@ -209,7 +242,7 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
     # Save sweep report
     report_dir = "reporting"
     os.makedirs(report_dir, exist_ok=True)
-    report_path = os.path.join(report_dir, f"king_parameter_sweep_{'_'.join(symbols)}.csv")
+    report_path = os.path.join(report_dir, f"{model}_parameter_sweep_{'_'.join(symbols)}.csv")
     df.to_csv(report_path, index=False)
     logging.info(f"💾 Comprehensive parameter sweep report saved → {report_path}")
     
@@ -223,7 +256,7 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
             
             config_dir = "config"
             os.makedirs(config_dir, exist_ok=True)
-            config_path = os.path.join(config_dir, f"optimal_sl_tp_{symbol}.json")
+            config_path = os.path.join(config_dir, f"optimal_sl_tp_{model}_{symbol}.json")
             
             if use_dynamic:
                 tp_val = float(best_row["TP Value"])
@@ -234,6 +267,7 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
                 
             optimal_config = {
                 "symbol": symbol,
+                "model": model,
                 "use_dynamic": bool(best_row["Use Dynamic"]),
                 "tp": tp_val,
                 "sl": sl_val,
@@ -244,7 +278,7 @@ def run_sweep(symbols, interval, sl_range, tp_range, conf_min, sort_by, use_dyna
                 json.dump(optimal_config, f, indent=4)
             logging.info(f"💾 Optimal config saved → {config_path}")
             
-            print_premium_table(symbol_df, sort_by, use_dynamic)
+            print_premium_table(symbol_df, sort_by, use_dynamic, model)
 
 
 if __name__ == "__main__":
@@ -253,6 +287,8 @@ if __name__ == "__main__":
                         help="List of symbols to sweep")
     parser.add_argument("--interval", type=str, default="15m",
                         help="Data interval")
+    parser.add_argument("--model", type=str, default="king_meta",
+                        help="Model key to sweep predictions for")
     parser.add_argument("--use-dynamic", action="store_true",
                         help="Perform sweep over dynamic ATR multipliers rather than static percentages")
     parser.add_argument("--sl-list", type=float, nargs="*", default=None,
@@ -271,8 +307,10 @@ if __name__ == "__main__":
                         help="Auto-range TP end")
     parser.add_argument("--tp-step", type=float, default=None,
                         help="Auto-range TP step size")
-    parser.add_argument("--conf-min", type=float, default=0.60,
-                        help="Minimum confidence threshold")
+    parser.add_argument("--conf-min", type=float, default=0.38,
+                        help="Minimum confidence threshold. NOTE: king_meta ensemble produces "
+                             "calibrated soft probabilities (mean~0.376, max~0.656 globally). "
+                             "Use 0.38-0.42 for king_meta; 0.55-0.65 for single models.")
     parser.add_argument("--walk-forward", action="store_true",
                         help="Use walk-forward rolling window optimization")
     parser.add_argument("--sort-by", type=str, default="return",
@@ -318,4 +356,4 @@ if __name__ == "__main__":
         logging.info(f"👑 Static Sweeper starting with target TP list: {[round(t*100, 3) for t in tp_range]}%")
         logging.info(f"👑 Static Sweeper starting with target SL list: {[round(s*100, 3) for s in sl_range]}%")
         
-    run_sweep(args.symbols, args.interval, sl_range, tp_range, args.conf_min, args.sort_by, args.use_dynamic, args.walk_forward)
+    run_sweep(args.symbols, args.interval, sl_range, tp_range, args.conf_min, args.sort_by, args.use_dynamic, args.walk_forward, args.model)

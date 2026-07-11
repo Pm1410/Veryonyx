@@ -119,7 +119,7 @@
 /* Positions Cards */
 .positions-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(3, 1fr);
   gap: 24px;
 }
 
@@ -685,7 +685,7 @@ button:disabled {
 /* KPI grids */
 .kpis-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(3, 1fr);
   gap: 24px;
 }
 .kpi-symbol-card {
@@ -772,6 +772,9 @@ button:disabled {
 .toggle-dot.btcusdt { background: #f59e0b; }
 .toggle-dot.ethusdt { background: #8b5cf6; }
 .toggle-dot.solusdt { background: #10b981; }
+.toggle-dot.bnbusdt { background: #f3ba2f; }
+.toggle-dot.avaxusdt { background: #e84142; }
+.toggle-dot.dogeusdt { background: #cca352; }
 
 .chart-empty {
   height: 100%;
@@ -1495,4 +1498,15 @@ tr:hover td {
   cursor: not-allowed;
   transform: none;
   box-shadow: none;
+}
+
+@media (max-width: 1024px) {
+  .positions-grid, .kpis-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+@media (max-width: 768px) {
+  .positions-grid, .kpis-grid {
+    grid-template-columns: 1fr;
+  }
 }

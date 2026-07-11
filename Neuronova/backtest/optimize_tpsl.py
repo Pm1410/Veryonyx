@@ -42,14 +42,11 @@ INITIAL_CAPITAL   = 10_000.0
 MIN_KELLY         = 0.05
 MIN_RR            = 2.0
 
-# ── Symbol-specific overrides ─────────────────────────────────────────────────
-# SOLUSDT has lower Meta-King confidence (mean 0.57, max 0.84 vs BTC/ETH >0.90)
-# Raising threshold and min R:R to only enter when the model is highly certain
 SYMBOL_THRESHOLD_OVERRIDES = {
-    "SOLUSDT": {0: 0.72, 1: 0.72, 2: 0.72},  # All regimes require 72%+ confidence
+    "SOLUSDT": {0: 0.60, 1: 0.60, 2: 0.60},  # Lowered to 60% for retrained calibrated model
 }
 SYMBOL_MIN_RR_OVERRIDES = {
-    "SOLUSDT": 2.5,   # Require better R:R to compensate for lower signal quality
+    "SOLUSDT": 2.0,   # Default min R:R
 }
 
 # ── Grid to search ───────────────────────────────────────────────────────────
@@ -270,10 +267,11 @@ def optimize(symbol="BTCUSDT", interval="15m"):
 
     print(f"   Loaded {len(fold_models)} King fold(s).")
 
-    # Held-out 10% slice
-    backtest_start = int(len(X) * 0.90)
-    X_bt           = X.iloc[backtest_start:].reset_index(drop=True)
-    ts_bt          = list(timestamps[backtest_start:])
+    # Use validation slice (80% to 90%) for parameter optimization to prevent OOS contamination
+    val_start = int(len(X) * 0.80)
+    val_end   = int(len(X) * 0.90)
+    X_bt           = X.iloc[val_start:val_end].reset_index(drop=True)
+    ts_bt          = list(timestamps[val_start:val_end])
 
     print(f"   Backtest window: {len(X_bt)} candles ({ts_bt[0]} → {ts_bt[-1]})")
 
@@ -288,7 +286,7 @@ def optimize(symbol="BTCUSDT", interval="15m"):
     # Build numpy candles array: [price, atr, regime, prob_up, prob_neutral, prob_down]
     # This avoids re-indexing pandas during the tight backtest loop
     print("🔧 Building candles numpy array for fast backtesting...")
-    atr_col    = "atr_14_15m" if "atr_14_15m" in X_bt.columns else ("current_atr" if "current_atr" in X_bt.columns else None)
+    atr_col    = "atr_14_15m" if "atr_14_15m" in X_bt.columns else ("current_atr" if "current_atr" in X_bt.columns else ("atr_14" if "atr_14" in X_bt.columns else None))
     regime_col = "latent_regime" if "latent_regime" in X_bt.columns else None
 
     prices  = X_bt["close"].values.astype(np.float64) if "close" in X_bt.columns else np.ones(len(X_bt))

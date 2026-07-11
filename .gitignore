@@ -35,7 +35,7 @@ Neuronova/config/.secrets.yaml
 Neuronova/config/telegram_credentials.yaml
 
 .agent
-.planning
+#.planning
 .venv
 .pycache__
 catboost_info

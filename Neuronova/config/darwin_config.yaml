@@ -30,6 +30,4 @@ log_dir: Neuronova/darwin_logs/
 agent_save_dir: Neuronova/models_trained
 template_config_path: Neuronova/config/dreamer_config.yaml
 symbol_timeframes:
-  BTCUSDT: ["15m"]
   ETHUSDT: ["15m"]
-  SOLUSDT: ["15m"]

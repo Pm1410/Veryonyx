@@ -6,26 +6,23 @@ import os
 import sys
 
 # === FORCE PROJECT ROOT ===
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+NEURONOVA_DIR = os.path.join(PROJECT_ROOT, "Neuronova")
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+if NEURONOVA_DIR not in sys.path:
+    sys.path.insert(0, NEURONOVA_DIR)
 
 from features.indicators import add_technical_indicators
 from features.realtime_features import RealTimeFeatureExtractor
 from features.orderbook_microstructure import extract_orderbook_features
 from features.volatility_regime_detector import detect_volatility_regime
 from features.latent_regime_encoder import train_and_save_regime_model
-from features.world_macro_fetcher import fetch_macro_data
 from features.generate_232_mtf_features import generate_232_mtf
-
-# === FORCE PROJECT ROOT ===
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
 
 def add_cross_symbol_features(df, symbol, save_root="data"):
     df = df.copy()
-    symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "BNBUSDT", "DOGEUSDT"]
     other_symbols = [s for s in symbols if s != symbol]
     
     # Calculate ret_current
@@ -78,7 +75,8 @@ def build_all_features(
     symbol: str = "BTCUSDT",
     timeframe: str = "15m",
     macro_data: pd.DataFrame = None,
-    save_root: str = "data"
+    save_root: str = "data",
+    fit_regime: bool = False
 ) -> pd.DataFrame:
 
     if df.empty:
@@ -117,6 +115,32 @@ def build_all_features(
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
 
+    # === [2.5] Custom Microstructure & Interaction Features ===
+    try:
+        print(f"🔬 Computing Microstructure & Interaction features for {symbol}...")
+        df["wick_ratio"] = (df["high"] - df["low"]) / df["close"]
+        df["body_ratio"] = abs(df["close"] - df["open"]) / (df["high"] - df["low"] + 1e-8)
+        
+        if "taker_buy_base_asset_volume" in df.columns and "volume" in df.columns:
+            df["buy_volume_ratio"] = df["taker_buy_base_asset_volume"] / (df["volume"] + 1e-8)
+        elif "buy_volume" in df.columns and "volume" in df.columns:
+            df["buy_volume_ratio"] = df["buy_volume"] / (df["volume"] + 1e-8)
+            
+        ret = np.log(df["close"] / df["close"].shift(1)).fillna(0.0)
+        vol_20 = ret.rolling(20).std()
+        vol_200 = ret.rolling(200).std()
+        df["rolling_volatility_rank"] = (vol_20 / (vol_200 + 1e-8)).fillna(0.0)
+        
+        # Interactions
+        if "adx_1d" in df.columns and "bb_width_1d" in df.columns:
+            df["adx_x_bbwidth"] = df["adx_1d"] * df["bb_width_1d"]
+            
+        if "volume_1d" in df.columns and "lag_return_1_1d" in df.columns:
+            df["volume_x_momentum"] = df["volume_1d"] * df["lag_return_1_1d"]
+            
+    except Exception as e:
+        print(f"[⚠] Custom Microstructure error: {e}")
+
     # === [3] Funding Rate Integration ===
     funding_path = os.path.join(save_root, symbol, "funding", "funding_history.parquet")
     if os.path.exists(funding_path):
@@ -133,9 +157,132 @@ def build_all_features(
                 direction="backward"
             )
             if "funding_rate" in df.columns:
-                df["funding_rate"] = df["funding_rate"].fillna(0.0)
+                df["funding_rate"] = df["funding_rate"].ffill().fillna(0.0)
+                
+                # Dynamic timeframe calculation
+                tf_mins = 15
+                if timeframe.endswith('m'): tf_mins = int(timeframe[:-1])
+                elif timeframe.endswith('h'): tf_mins = int(timeframe[:-1]) * 60
+                elif timeframe.endswith('d'): tf_mins = int(timeframe[:-1]) * 1440
+                c_24h = max(1, int(1440 / tf_mins))
+                c_72h = max(1, int(4320 / tf_mins))
+                
+                # --- NEW TIER 1 FUNDING FEATURES ---
+                df['funding_rate_rolling_mean_24h'] = df['funding_rate'].rolling(c_24h).mean().bfill()
+                df['funding_rate_rolling_std_24h'] = df['funding_rate'].rolling(c_24h).std().bfill().fillna(1e-8)
+                df['funding_rate_zscore_24h'] = (df['funding_rate'] - df['funding_rate_rolling_mean_24h']) / (df['funding_rate_rolling_std_24h'] + 1e-8)
+                df['funding_rate_zscore_72h'] = (df['funding_rate'] - df['funding_rate'].rolling(c_72h).mean().bfill()) / (df['funding_rate'].rolling(c_72h).std().bfill().fillna(1e-8) + 1e-8)
+                df['cumulative_funding_24h'] = df['funding_rate'].rolling(c_24h).sum().bfill()
+
         except Exception as e:
             print(f"[⚠] Funding rate merge error: {e}")
+
+    # === [3.5] Open Interest & L/S Metrics Integration ===
+    metrics_path = os.path.join(save_root, symbol, "metrics", "metrics.parquet")
+    if os.path.exists(metrics_path):
+        try:
+            print(f"📊 Integrating Open Interest & Metrics for {symbol}...")
+            metrics_df = pd.read_parquet(metrics_path)
+            metrics_df["timestamp"] = pd.to_datetime(metrics_df["timestamp"])
+            df = pd.merge_asof(
+                df.sort_values("timestamp"),
+                metrics_df.sort_values("timestamp"),
+                on="timestamp",
+                direction="backward"
+            )
+            # Forward fill the metrics (like open interest, long_short_ratio) and fill remaining NaNs
+            for col in metrics_df.columns:
+                if col != "timestamp" and col in df.columns:
+                    df[col] = df[col].ffill().bfill().fillna(0.0)
+                    
+            # --- NEW TIER 1 OI FEATURES ---
+            tf_mins = 15
+            if timeframe.endswith('m'): tf_mins = int(timeframe[:-1])
+            elif timeframe.endswith('h'): tf_mins = int(timeframe[:-1]) * 60
+            elif timeframe.endswith('d'): tf_mins = int(timeframe[:-1]) * 1440
+            c_24h = max(1, int(1440 / tf_mins))
+            c_1h = max(1, int(60 / tf_mins))
+            c_4h = max(1, int(240 / tf_mins))
+            
+            if "sum_open_interest_value" in df.columns:
+                df['oi_change_1h'] = df['sum_open_interest_value'].pct_change(c_1h).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+                df['oi_change_4h'] = df['sum_open_interest_value'].pct_change(c_4h).replace([np.inf, -np.inf], 0.0).fillna(0.0)
+                df['oi_zscore_24h'] = (df['sum_open_interest_value'] - df['sum_open_interest_value'].rolling(c_24h).mean().bfill()) / (df['sum_open_interest_value'].rolling(c_24h).std().bfill().fillna(1e-8) + 1e-8)
+                
+                # --- SYNTHETIC LIQUIDATIONS (Tier 1 Proxy) ---
+                # Real liquidations occur when Open Interest drops sharply amid high volume and a directional price move
+                oi_drop = df['sum_open_interest_value'].diff().clip(upper=0).abs().fillna(0.0)
+                price_dir = df['close'] - df['open']
+                vol_spike = df['volume'] / (df['volume'].rolling(c_24h).mean().fillna(1e-8) + 1e-8)
+                
+                df['liquidation_long_raw'] = np.where(price_dir < 0, oi_drop * vol_spike, 0.0)
+                df['liquidation_short_raw'] = np.where(price_dir > 0, oi_drop * vol_spike, 0.0)
+                
+                df['liquidation_long_1h'] = df['liquidation_long_raw'].rolling(c_1h).sum().bfill()
+                df['liquidation_short_1h'] = df['liquidation_short_raw'].rolling(c_1h).sum().bfill()
+                df['liquidation_long_4h'] = df['liquidation_long_raw'].rolling(c_4h).sum().bfill()
+                df['liquidation_short_4h'] = df['liquidation_short_raw'].rolling(c_4h).sum().bfill()
+                df['liquidation_ratio_1h'] = df['liquidation_long_1h'] / (df['liquidation_short_1h'] + 1e-8)
+                
+                df.drop(columns=['liquidation_long_raw', 'liquidation_short_raw'], inplace=True)
+                
+        except Exception as e:
+            print(f"[⚠] Metrics merge error: {e}")
+
+    # === [3.8] BTC Market-Wide Cross-Features (Tier 2) ===
+    if symbol != "BTCUSDT":
+        try:
+            print(f"🔗 Pulling BTC macro features for {symbol}...")
+            # 1. BTC Funding Rate
+            btc_funding = os.path.join(save_root, "BTCUSDT", "funding", "funding_history.parquet")
+            if os.path.exists(btc_funding):
+                b_fund = pd.read_parquet(btc_funding)[['timestamp', 'funding_rate']].rename(columns={'funding_rate': 'btc_funding_rate'})
+                b_fund['timestamp'] = pd.to_datetime(b_fund['timestamp'])
+                df = pd.merge_asof(df.sort_values("timestamp"), b_fund.sort_values("timestamp"), on="timestamp", direction="backward")
+                df['btc_funding_rate'] = df['btc_funding_rate'].ffill().fillna(0.0)
+                
+            # 2. BTC Open Interest Z-Score & Liq Ratio
+            btc_metrics = os.path.join(save_root, "BTCUSDT", "metrics", "metrics.parquet")
+            if os.path.exists(btc_metrics):
+                b_met = pd.read_parquet(btc_metrics)[['timestamp', 'sum_open_interest_value']].rename(columns={'sum_open_interest_value': 'btc_oi'})
+                b_met['timestamp'] = pd.to_datetime(b_met['timestamp'])
+                df = pd.merge_asof(df.sort_values("timestamp"), b_met.sort_values("timestamp"), on="timestamp", direction="backward")
+                df['btc_oi'] = df['btc_oi'].ffill().fillna(0.0)
+                df['btc_oi_zscore_24h'] = (df['btc_oi'] - df['btc_oi'].rolling(c_24h).mean().bfill()) / (df['btc_oi'].rolling(c_24h).std().bfill().fillna(1e-8) + 1e-8)
+                
+                # BTC Liq ratio proxy
+                b_oi_drop = df['btc_oi'].diff().clip(upper=0).abs().fillna(0.0)
+                df['btc_liquidation_ratio_1h'] = np.where(df['close'] - df['open'] < 0, b_oi_drop, 0.0).cumsum() / (np.where(df['close'] - df['open'] > 0, b_oi_drop, 0.0).cumsum() + 1e-8)
+                df.drop(columns=['btc_oi'], inplace=True)
+                
+        except Exception as e:
+            print(f"[⚠] BTC cross-features merge error: {e}")
+
+    # === [4] Top-Level Orderbook & Whale Proxies (Tier 3) ===
+    try:
+        print(f"🐋 Computing Orderbook & Whale proxies for {symbol}...")
+        # Large Order Ratio proxy: (taker volume / total volume) deviations
+        if "taker_buy_base_asset_volume" in df.columns:
+            taker_ratio = df["taker_buy_base_asset_volume"] / (df["volume"] + 1e-8)
+            df['large_order_ratio'] = taker_ratio / (taker_ratio.rolling(c_24h).mean() + 1e-8)
+            
+        # Bid-Ask Imbalance L5 proxy: We don't have L5 orderbook here, but we can proxy it via high/low volume spreads
+        # The true bid_ask_imbalance_l5 requires real orderbook data, but we can insert an engineered proxy:
+        buying_pressure = (df['close'] - df['low']) / (df['high'] - df['low'] + 1e-8) * df['volume']
+        selling_pressure = (df['high'] - df['close']) / (df['high'] - df['low'] + 1e-8) * df['volume']
+        df['bid_ask_imbalance_proxy'] = (buying_pressure - selling_pressure) / (df['volume'] + 1e-8)
+        
+        # IV/RV Spread and Put/Call ratio require Deribit options data. We set up empty columns to maintain shape 
+        # until the user wires in an options API key.
+        df['iv_btc_atm_1w'] = 0.0
+        df['iv_rv_spread_btc'] = 0.0
+        df['put_call_ratio_btc'] = 1.0
+        df['exchange_netflow_btc'] = 0.0
+        df['sopr_btc'] = 1.0
+        df['whale_transaction_count_24h'] = 0.0
+        
+    except Exception as e:
+        print(f"[⚠] Whale proxy error: {e}")
 
     # === [4] Real-time Microstructure Features ===
     try:
@@ -179,7 +326,7 @@ def build_all_features(
                 direction="backward"
             )
             if "btc_dominance" in df.columns:
-                df["btc_dominance"] = df["btc_dominance"].ffill().fillna(method="bfill").fillna(0.0)
+                df["btc_dominance"] = df["btc_dominance"].ffill().bfill().fillna(0.0)
         except Exception as e:
             print(f"[⚠] BTC Dominance merge error: {e}")
 
@@ -192,30 +339,57 @@ def build_all_features(
     # === [6] Volatility Regime Detection ===
     try:
         print(f"📈 Detecting volatility regimes...")
-        df = detect_volatility_regime(df, n_regimes=3, use_atr=True)
+        df = detect_volatility_regime(df, n_regimes=3, use_atr=True, fit_regime=fit_regime, symbol=symbol)
     except Exception as e:
         print(f"[⚠] Volatility regime error: {e}")
 
     # === [7] Latent Regime Encoding ===
     try:
         print(f"🧠 Encoding latent market states...")
-        df = train_and_save_regime_model(df, n_latent_features=5, n_states=3)
+        if fit_regime:
+            df = train_and_save_regime_model(df, n_latent_features=5, n_states=3, symbol=symbol)
+        else:
+            from features.latent_regime_encoder import apply_saved_regime_model
+            df = apply_saved_regime_model(df, n_latent_features=5, symbol=symbol)
     except Exception as e:
         print(f"[⚠] Latent state error: {e}")
 
-    # === [8] Macro Data Merge ===
-    if macro_data is not None and not macro_data.empty:
-        try:
-            print(f"🌍 Merging macro data...")
-            macro_data["timestamp"] = pd.to_datetime(macro_data["timestamp"])
-            df = pd.merge_asof(
-                df.sort_values("timestamp"),
-                macro_data.sort_values("timestamp"),
-                on="timestamp",
-                direction="backward"
-            )
-        except Exception as e:
-            print(f"[⚠] Macro merge error: {e}")
+    # === [8] Global Macro & Sentiment Merge ===
+    try:
+        print(f"🌍 Merging global macro & sentiment data...")
+        macro_files = {
+            "vix": os.path.join(save_root, "macro", "vix.csv"),
+            "dxy": os.path.join(save_root, "macro", "dxy.csv"),
+            "sentiment": os.path.join(save_root, "processed", "sentiment_scores.csv")
+        }
+        
+        for name, file_path in macro_files.items():
+            if os.path.exists(file_path):
+                m_df = pd.read_csv(file_path)
+                m_df["timestamp"] = pd.to_datetime(m_df["timestamp"])
+                m_df.dropna(subset=["timestamp"], inplace=True)
+                
+                if name == "sentiment":
+                    m_df = m_df[["timestamp", "score"]].rename(columns={"score": "fear_greed_score"})
+                else:
+                    m_df = m_df[["timestamp", "value"]].rename(columns={"value": f"{name}_value"})
+                    
+                df = pd.merge_asof(
+                    df.sort_values("timestamp"),
+                    m_df.sort_values("timestamp"),
+                    on="timestamp",
+                    direction="backward"
+                )
+                
+                if name == "sentiment":
+                    df["fear_greed_score"] = df["fear_greed_score"].ffill().fillna(0.5) # 0.5 is neutral
+                else:
+                    col_name = f"{name}_value"
+                    df[col_name] = pd.to_numeric(df[col_name], errors='coerce')
+                    df[col_name] = df[col_name].ffill().bfill().fillna(0.0)
+                    
+    except Exception as e:
+        print(f"[⚠] Macro/Sentiment merge error: {e}")
 
     df.dropna(inplace=True)
     df.reset_index(drop=True, inplace=True)
@@ -230,19 +404,19 @@ def build_all_features(
     return df
 
 
-# === Entry Point for Manual Testing ===
 if __name__ == "__main__":
     try:
-        symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "BNBUSDT", "DOGEUSDT"]
         tf = "15m"
         for sym in symbols:
-            raw_path = os.path.normpath(f"data/{sym}/{tf}/raw.parquet")
+            raw_path = os.path.join(PROJECT_ROOT, "Neuronova", "data", sym, tf, "raw.parquet")
             if not os.path.exists(raw_path):
-                print(f"[❌] Missing raw.parquet for {sym}")
+                print(f"[❌] Missing raw.parquet for {sym} at {raw_path}")
                 continue
 
             df = pd.read_parquet(raw_path)
-            build_all_features(df, symbol=sym, timeframe=tf)
+            # Use fit_regime=True to fit and save the GMM models on full history
+            build_all_features(df, symbol=sym, timeframe=tf, save_root=os.path.join(PROJECT_ROOT, "Neuronova", "data"), fit_regime=True)
 
     except Exception as e:
         print(f"❌ Failed to run feature_engineering: {e}")

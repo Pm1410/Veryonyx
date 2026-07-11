@@ -11,10 +11,9 @@ import optuna
 import logging
 import sys
 
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, log_loss, f1_score
+from sklearn.metrics import accuracy_score, classification_report, log_loss, f1_score
 from sklearn.utils.class_weight import compute_sample_weight
 
-# === Setup ===
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -24,13 +23,11 @@ logging.basicConfig(level=logging.INFO, format='[%(asctime)s] 🐉 %(levelname)s
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 warnings.filterwarnings("ignore")
 
-# === GPU Check ===
 def enforce_gpu():
     if not torch.cuda.is_available():
         raise EnvironmentError("GPU not available. This script requires GPU for XGBoost hist tree method.")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-# === Utils ===
 def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
@@ -59,7 +56,22 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
         
     return splits
 
-# === Data Loader ===
+def add_regime(df):
+    df["vol"] = df["close"].pct_change().rolling(50, min_periods=50).std()
+    df["ema_fast"] = df["close"].ewm(span=20, min_periods=20).mean()
+    df["ema_slow"] = df["close"].ewm(span=100, min_periods=100).mean()
+    df.dropna(subset=["vol", "ema_fast", "ema_slow"], inplace=True)
+
+    df["regime"] = np.select(
+        [
+            (df.ema_fast > df.ema_slow) & (df.vol < df.vol.median()),
+            (df.ema_fast < df.ema_slow) & (df.vol < df.vol.median()),
+        ],
+        [0, 1],
+        default=2
+    )
+    return df
+
 def load_data(symbol="BTCUSDT", interval="15m"):
     path = f"data/{symbol}/{interval}/labeled.parquet"
     if not os.path.exists(path):
@@ -67,13 +79,20 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df = pd.read_parquet(path)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
+        
+    
     df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
     df.set_index("timestamp", inplace=True)
     
-    # Needs to be sorted natively for Time Series CV Ensembles
     df = df.sort_index()
     
+    df = add_regime(df)
     y = df["target"].astype(int)
+    dist = pd.Series(y).value_counts(normalize=True).sort_index()
+    logging.info(f"Label distribution (0=DOWN, 1=NEUTRAL, 2=UP):\n{dist.to_string()}")
+
+    regime = df["regime"]
+
     drop_cols = [
         "target", "target_3class", "target_binary", "future_return",
         "tp_price", "sl_price", "tp_hit", "sl_hit",
@@ -83,68 +102,129 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     ]
     X = df.drop(columns=[col for col in drop_cols if col in df.columns], errors="ignore")
     X = X.select_dtypes(include=[np.number]).astype(np.float32)
-    # Drop all-zero pad_* columns (96 zero-variance columns from SSL encoder padding)
     pad_cols = [c for c in X.columns if c.startswith("pad_")]
     X = X.drop(columns=pad_cols)
-    # Drop any remaining zero-variance features
     from sklearn.feature_selection import VarianceThreshold
     selector = VarianceThreshold(threshold=1e-8)
     X_arr = selector.fit_transform(X.values)
     X = pd.DataFrame(X_arr, columns=X.columns[selector.get_support()], index=X.index)
     
-    return X, y
+    return X, y, regime
 
-# === Main Pipeline ===
-def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=8, n_splits=3):
+def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=30, n_splits=3):
     enforce_gpu()
-    logging.info(f"\n🚀 Forging Ultimate Limit-Pushing XGBoost Council Member for {symbol}_{interval}")
+    logging.info(f"\n🚀 Forging Limit-Pushing Regime-wise XGBoost Organism for {symbol}_{interval}")
     
     try:
-        X, y = load_data(symbol, interval)
+        X, y, regime = load_data(symbol, interval)
     except Exception as e:
         logging.error(f"❌ Failed to load/validate {symbol}-{interval}: {e}")
         return
 
-    # To process class imbalance locally and temporally logically
-    global_sample_weights = compute_sample_weight("balanced", y)
+    models = {}
+    feature_importances = {}
+    out_probs_all = []
+    out_idx_all = []
+    out_targets_all = []
 
-    # === OPTUNA HYPERPARAMETER TUNING ===
-    def objective(trial):
-        params = {
+    model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/xgb_ensemble"
+    os.makedirs(model_dir, exist_ok=True)
+
+    for r in sorted(regime.unique()):
+        logging.info(f"\n--- Processing Regime {r} ---")
+        idx = regime == r
+        Xr, yr = X[idx], y[idx]
+        
+        if len(Xr) < 100:
+            logging.warning(f"Regime {r} has too few samples ({len(Xr)}). Skipping.")
+            continue
+
+        regime_splits = 2 if len(Xr) < 3000 else n_splits
+
+        def objective(trial):
+            params = {
+                "objective": "multi:softprob",
+                "eval_metric": "mlogloss",
+                "num_class": 3,
+                "tree_method": "hist",
+                "device": "cuda",
+                "early_stopping_rounds": 50,
+                "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.15, log=True),
+                "max_depth": trial.suggest_int("max_depth", 4, 8),
+                "min_child_weight": trial.suggest_int("min_child_weight", 10, 200),
+                "subsample": trial.suggest_float("subsample", 0.4, 0.9),
+                "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 0.8),
+                "reg_alpha": trial.suggest_float("reg_alpha", 0.1, 50.0, log=True),
+                "reg_lambda": trial.suggest_float("reg_lambda", 0.1, 50.0, log=True),
+                "gamma": trial.suggest_float("gamma", 0.0, 10.0),
+                "n_estimators": trial.suggest_int("n_estimators", 500, 3000)
+            }
+
+            splits = get_purged_cv_splits(len(Xr), n_splits=2, embargo=20)
+            scores = []
+
+            for tr_idx, va_idx in splits:
+                X_tr, y_tr = Xr.iloc[tr_idx], yr.iloc[tr_idx]
+                X_va, y_va = Xr.iloc[va_idx], yr.iloc[va_idx]
+                class_weights = {0: 1.0, 1: 2.5, 2: 1.0}
+                sw_tr = np.array([class_weights[c] for c in y_tr.values])
+
+                for c in [0, 1, 2]:
+                    if c not in y_tr.values:
+                        X_tr = pd.concat([X_tr, X_tr.iloc[[0]]], ignore_index=True)
+                        y_tr = pd.concat([y_tr, pd.Series([c])], ignore_index=True)
+                        sw_tr = np.append(sw_tr, 1.0)
+
+                model = xgb.XGBClassifier(**params)
+                model.fit(
+                    X_tr, y_tr,
+                    sample_weight=sw_tr,
+                    eval_set=[(X_va, y_va)],
+                    verbose=False
+                )
+                
+                preds = model.predict_proba(X_va)
+                scores.append(log_loss(y_va, preds, labels=[0, 1, 2]))
+
+            return np.mean(scores) if scores else 0.0
+
+        logging.info(f"Starting Optuna search for Regime {r} ({n_trials} trials)...")
+        study = optuna.create_study(direction="minimize")
+        study.optimize(objective, n_trials=n_trials)
+        
+        best_params = study.best_params
+        best_params.update({
             "objective": "multi:softprob",
             "eval_metric": "mlogloss",
             "num_class": 3,
             "tree_method": "hist",
             "device": "cuda",
-            "early_stopping_rounds": 50,
-            "learning_rate": trial.suggest_float("learning_rate", 0.001, 0.15, log=True),
-            "max_depth": trial.suggest_int("max_depth", 3, 12),
-            "min_child_weight": trial.suggest_int("min_child_weight", 1, 20),
-            "subsample": trial.suggest_float("subsample", 0.5, 1.0),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.4, 1.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 1e-4, 20.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-4, 20.0, log=True),
-            "gamma": trial.suggest_float("gamma", 0.0, 10.0),
-            "n_estimators": trial.suggest_int("n_estimators", 200, 1500)
-        }
+            "early_stopping_rounds": 50
+        })
+        
+        logging.info(f"🏆 Best XGBoost params discovered for Regime {r}:\n{json.dumps(best_params, indent=4)}")
 
-        # Faster 3-fold evaluation during tuning
-        splits = get_purged_cv_splits(len(X), n_splits=3, embargo=20)
-        scores = []
+        splits = get_purged_cv_splits(len(Xr), n_splits=regime_splits, embargo=20)
+        
+        models[r] = []
+        regime_importances = []
+        
+        for fold, (tr_idx, va_idx) in enumerate(splits):
+            X_tr, y_tr = Xr.iloc[tr_idx], yr.iloc[tr_idx]
+            X_va, y_va = Xr.iloc[va_idx], yr.iloc[va_idx]
+            class_weights = {0: 1.0, 1: 2.5, 2: 1.0}
+            sw_tr = np.array([class_weights[c] for c in y_tr.values])
 
-        for tr_idx, va_idx in splits:
-            X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]
-            X_va, y_va = X.iloc[va_idx], y.iloc[va_idx]
-            sw_tr = global_sample_weights[tr_idx]
-
-            # Inject dummy rows for any missing class to prevent degenerate folds
             for c in [0, 1, 2]:
                 if c not in y_tr.values:
                     X_tr = pd.concat([X_tr, X_tr.iloc[[0]]], ignore_index=True)
                     y_tr = pd.concat([y_tr, pd.Series([c])], ignore_index=True)
                     sw_tr = np.append(sw_tr, 1.0)
-
-            model = xgb.XGBClassifier(**params)
+            
+            logging.info(f"Training Regime {r} Deep Fold {fold+1}/{regime_splits}...")
+            
+            best_params["random_state"] = 42 + fold
+            model = xgb.XGBClassifier(**best_params)
             model.fit(
                 X_tr, y_tr,
                 sample_weight=sw_tr,
@@ -152,111 +232,58 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=8, n_spl
                 verbose=False
             )
             
-            preds = model.predict_proba(X_va)
-            scores.append(log_loss(y_va, preds, labels=[0, 1, 2]))
+            probs = model.predict_proba(X_va)
+            
+            out_probs_all.append(probs)
+            out_idx_all.append(Xr.iloc[va_idx].index)
+            out_targets_all.append(y_va.values)
+            
+            models[r].append(model)
+            regime_importances.append(model.feature_importances_)
+            
+            model.save_model(f"{model_dir}/xgb_regime_{r}_fold_{fold}.json")
 
-        return np.mean(scores)
+        feature_importances[r] = np.mean(regime_importances, axis=0)
+        top_features = pd.DataFrame({'feature': Xr.columns, 'importance': feature_importances[r]})
+        top_features = top_features.sort_values(by='importance', ascending=False).head(20)
+        top_features.to_csv(f"{model_dir}/feature_importance_regime_{r}.csv", index=False)
 
-    logging.info(f"Starting Optuna search for XGBoost Organism ({n_trials} trials)...")
-    study = optuna.create_study(direction="minimize")
-    study.optimize(objective, n_trials=n_trials)
-    
-    best_params = study.best_params
-    best_params.update({
-        "objective": "multi:softprob",
-        "eval_metric": "mlogloss",
-        "num_class": 3,
-        "tree_method": "hist",
-        "device": "cuda",
-        "early_stopping_rounds": 50
-    })
-    
-    logging.info(f"🏆 Best XGBoost params discovered:\n{json.dumps(best_params, indent=4)}")
-
-    # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
-    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
-    
-    model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/xgb_ensemble"
-    os.makedirs(model_dir, exist_ok=True)
-    
-    oof_probs = np.zeros((len(X), 3))
-    valid_eval_indices = []
-    models = []
-    
-    for fold, (tr_idx, va_idx) in enumerate(splits):
-        valid_eval_indices.extend(va_idx)
-        X_tr, y_tr = X.iloc[tr_idx], y.iloc[tr_idx]
-        X_va, y_va = X.iloc[va_idx], y.iloc[va_idx]
-        sw_tr = global_sample_weights[tr_idx]
-
-        # Inject dummy rows for any missing class to prevent degenerate folds
-        for c in [0, 1, 2]:
-            if c not in y_tr.values:
-                logging.warning(f"XGB Fold {fold}: train missing class {c} — injecting dummy row.")
-                X_tr = pd.concat([X_tr, X_tr.iloc[[0]]], ignore_index=True)
-                y_tr = pd.concat([y_tr, pd.Series([c])], ignore_index=True)
-                sw_tr = np.append(sw_tr, 1.0)
+    if out_probs_all:
+        probs = np.vstack(out_probs_all)
+        idx = np.concatenate(out_idx_all)
+        targets = np.concatenate(out_targets_all)
         
-        logging.info(f"Training Deep Fold {fold+1}/{n_splits}...")
+        coverage = len(idx) / len(X)
+        logging.info(f"OOF Coverage: {coverage:.1%} of total data")
+        if coverage < 0.55:
+            logging.warning(f"⚠️ Low OOF coverage! King meta will have reduced training data.")
+
+        logging.info(f"\n--- 💯 XGBoost Meta-Ensemble OOF Results ---")
+        preds_class = np.argmax(probs, axis=1)
+        logging.info(f"Test Accuracy: {accuracy_score(targets, preds_class):.4f}")
+        logging.info(f"LogLoss: {log_loss(targets, probs, labels=[0, 1, 2]):.4f}")
+        logging.info(f"F1 Score: {f1_score(targets, preds_class, average='macro'):.4f}")
+        logging.info(f"\n{classification_report(targets, preds_class)}")
+
+        df_preds = pd.DataFrame(probs, columns=["prob_down", "prob_neutral", "prob_up"], index=idx)
+        df_preds.sort_index(inplace=True)
+        df_preds.reset_index(inplace=True)
+        if "index" in df_preds.columns and "timestamp" not in df_preds.columns:
+            df_preds = df_preds.rename(columns={"index": "timestamp"})
+        df_preds["model"] = "xgb_ensemble"
         
-        best_params["random_state"] = 42 + fold  # Force varied seeds for ensemble diversity
-        model = xgb.XGBClassifier(**best_params)
-        model.fit(
-            X_tr, y_tr,
-            sample_weight=sw_tr,
-            eval_set=[(X_va, y_va)],
-            verbose=False
-        )
-        
-        probs = model.predict_proba(X_va)
-        oof_probs[va_idx] = probs
-        models.append(model)
-        
-        model.save_model(f"{model_dir}/xgb_fold_{fold}.json")
-
-    logging.info(f"✅ Deep XGBoost Ensemble Models saved to {model_dir}")
-
-    # === ENSEMBLE EVALUATION ===
-    eval_idx_all = np.concatenate(valid_eval_indices) if len(splits)==1 else np.concatenate([idx for _, idx in splits])
-    y_true_eval = y.iloc[eval_idx_all]
-    probs_eval = oof_probs[eval_idx_all]
-    preds_eval = np.argmax(probs_eval, axis=1)
-
-    logging.info(f"\n--- 💯 Deep XGBoost OOF Results ---")
-    logging.info(f"Test Accuracy: {accuracy_score(y_true_eval, preds_eval):.4f}")
-    logging.info(f"LogLoss: {log_loss(y_true_eval, probs_eval, labels=[0, 1, 2]):.4f}")
-    logging.info(f"F1 Score: {f1_score(y_true_eval, preds_eval, average='macro'):.4f}")
-    logging.info(f"\n{classification_report(y_true_eval, preds_eval, zero_division=0)}")
-
-    # Plot top features across ensemble
-    f_imps = [m.feature_importances_ for m in models]
-    avg_imp = np.mean(f_imps, axis=0)
-    imp_df = pd.DataFrame({"feature": X.columns, "importance": avg_imp})
-    top_features = imp_df.sort_values("importance", ascending=False).head(20)
-    logging.info(f"\n🧬 What the XGBoost Minister values most:\n{top_features.to_string(index=False)}")
-
-    # === SAVE OOF SOFT PRED FILE ===
-    df_preds = pd.DataFrame(oof_probs, columns=["prob_down", "prob_neutral", "prob_up"])
-    
-    # Map back temporal alignments
-    df_preds["timestamp"] = X.index
-    df_preds = df_preds.iloc[eval_idx_all].reset_index(drop=True)
-    df_preds["model"] = "xgb_ensemble"
-
-    pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
-    os.makedirs(pred_out_path, exist_ok=True)
-    out_file = f"{pred_out_path}/xgb_ensemble_oof.parquet"
-    df_preds.to_parquet(out_file, index=False)
-    
-    logging.info(f"✅ Saved OOF Probabilities dynamically routing to the King Meta-Model: {out_file}")
-
+        pred_out_path = f"data/processed/{symbol}/{interval}/soft_preds"
+        os.makedirs(pred_out_path, exist_ok=True)
+        out_file = f"{pred_out_path}/xgb_ensemble_oof.parquet"
+        df_preds.to_parquet(out_file, index=False)
+        logging.info(f"✅ Saved OOF Probabilities routing to King Meta-Model: {out_file}")
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs='+', default=["BTCUSDT", "ETHUSDT", "SOLUSDT"])
+    parser.add_argument("--symbols", nargs='+', default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--trials", type=int, default=8)
+    parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--splits", type=int, default=3)
     args = parser.parse_args()
 

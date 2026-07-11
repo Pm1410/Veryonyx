@@ -36,11 +36,19 @@ def compute_atr(df: pd.DataFrame, window: int = 14) -> pd.Series:
     return atr
 
 
+import os
+import joblib
+
+MODEL_SAVE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "models_trained"))
+os.makedirs(MODEL_SAVE_DIR, exist_ok=True)
+
 def detect_volatility_regime(df: pd.DataFrame,
                              method: str = "kmeans",
                              n_regimes: int = 3,
                              vol_window: int = 20,
-                             use_atr: bool = False) -> pd.DataFrame:
+                             use_atr: bool = False,
+                             fit_regime: bool = False,
+                             symbol: str = "BTCUSDT") -> pd.DataFrame:
     """
     Detects volatility regimes in price data.
 
@@ -50,6 +58,8 @@ def detect_volatility_regime(df: pd.DataFrame,
     - n_regimes: number of regimes to classify into
     - vol_window: lookback window for volatility metric
     - use_atr: if True, use ATR instead of log return std
+    - fit_regime: if True, retrain and save volatility cluster centers.
+    - symbol: symbol string to suffix-save models.
 
     Returns:
     - Modified DataFrame with:
@@ -64,25 +74,39 @@ def detect_volatility_regime(df: pd.DataFrame,
     else:
         df['volatility_metric'] = compute_rolling_volatility(df, vol_window)
 
-    # Replace deprecated fillna method
     df['volatility_metric'] = df['volatility_metric'].bfill()
-
-    # Drop NA before clustering
     X = df[['volatility_metric']].dropna()
 
-    if method == "kmeans":
-        model = KMeans(n_clusters=n_regimes, random_state=42)
-        regimes = model.fit_predict(X)
-        df.loc[X.index, 'volatility_regime'] = regimes
+    centers_path = os.path.join(MODEL_SAVE_DIR, f"volatility_centers_{symbol}.pkl")
+
+    if fit_regime:
+        if method == "kmeans":
+            model = KMeans(n_clusters=n_regimes, random_state=42)
+            model.fit(X)
+            # Extract and sort cluster centers to ensure low -> high mapping
+            centers = np.sort(model.cluster_centers_.flatten())
+            joblib.dump(centers, centers_path)
+            print(f"[📈] Saved volatility cluster centers for {symbol}: {centers}")
+        else:
+            raise NotImplementedError(f"❌ Clustering method '{method}' not implemented")
     else:
-        raise NotImplementedError(f"❌ Clustering method '{method}' not implemented")
+        # Load pre-trained centers
+        try:
+            centers = joblib.load(centers_path)
+        except FileNotFoundError:
+            print(f"[⚠️] Volatility centers file for {symbol} not found! Fitting new centers on input.")
+            model = KMeans(n_clusters=n_regimes, random_state=42)
+            model.fit(X)
+            centers = np.sort(model.cluster_centers_.flatten())
+            joblib.dump(centers, centers_path)
 
-    # Remap regimes to ordered (low → high)
-    regime_means = df.groupby('volatility_regime')['volatility_metric'].mean()
-    ordered = regime_means.sort_values().index
-    mapping = {old: new for new, old in enumerate(ordered)}
-    df['volatility_regime'] = df['volatility_regime'].map(mapping)
+    # Assign regime based on distance to sorted centers (0 = lowest, 2 = highest)
+    # distance to each center: shape (len(df), n_regimes)
+    metrics = df['volatility_metric'].values[:, np.newaxis]
+    distances = np.abs(metrics - centers)
+    regimes = np.argmin(distances, axis=1)
 
+    df['volatility_regime'] = regimes
     df['volatility_regime'] = df['volatility_regime'].astype(int)
 
     return df

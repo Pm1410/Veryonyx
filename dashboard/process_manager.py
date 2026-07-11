@@ -97,6 +97,9 @@ class ProcessManager:
             "BTCUSDT": deque(maxlen=LOG_BUFFER_SIZE),
             "ETHUSDT": deque(maxlen=LOG_BUFFER_SIZE),
             "SOLUSDT": deque(maxlen=LOG_BUFFER_SIZE),
+            "BNBUSDT": deque(maxlen=LOG_BUFFER_SIZE),
+            "AVAXUSDT": deque(maxlen=LOG_BUFFER_SIZE),
+            "DOGEUSDT": deque(maxlen=LOG_BUFFER_SIZE),
             "Training": deque(maxlen=LOG_BUFFER_SIZE),
             "Backtest": deque(maxlen=LOG_BUFFER_SIZE),
         }
@@ -266,6 +269,9 @@ class ProcessManager:
             "BTCUSDT": self.get_runner_status("BTCUSDT"),
             "ETHUSDT": self.get_runner_status("ETHUSDT"),
             "SOLUSDT": self.get_runner_status("SOLUSDT"),
+            "BNBUSDT": self.get_runner_status("BNBUSDT"),
+            "AVAXUSDT": self.get_runner_status("AVAXUSDT"),
+            "DOGEUSDT": self.get_runner_status("DOGEUSDT"),
         }
 
     # ── Training management ─────────────────────────────────────────────────────

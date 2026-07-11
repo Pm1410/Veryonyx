@@ -114,7 +114,8 @@ async def send_control_panel(reply_func, context: ContextTypes.DEFAULT_TYPE) -> 
         "*Current Statuses:*\n"
         f"• *BTCUSDT*: {emoji_status.get('BTCUSDT', 'Unknown')}\n"
         f"• *ETHUSDT*: {emoji_status.get('ETHUSDT', 'Unknown')}\n"
-        f"• *SOLUSDT*: {emoji_status.get('SOLUSDT', 'Unknown')}\n\n"
+        f"• *SOLUSDT*: {emoji_status.get('SOLUSDT', 'Unknown')}\n"
+        f"• *BNBUSDT*: {emoji_status.get('BNBUSDT', 'Unknown')}\n\n"
         "Use the options below to control or monitor the execution runners."
     )
 
@@ -132,6 +133,10 @@ async def send_control_panel(reply_func, context: ContextTypes.DEFAULT_TYPE) -> 
             InlineKeyboardButton("🛑 Stop SOL", callback_data="stop_SOLUSDT")
         ],
         [
+            InlineKeyboardButton("🚀 Start BNB", callback_data="start_BNBUSDT"),
+            InlineKeyboardButton("🛑 Stop BNB", callback_data="stop_BNBUSDT")
+        ],
+        [
             InlineKeyboardButton("📊 Status Details", callback_data="status"),
             InlineKeyboardButton("💼 Open Positions", callback_data="positions")
         ],
@@ -146,10 +151,16 @@ async def send_control_panel(reply_func, context: ContextTypes.DEFAULT_TYPE) -> 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not check_auth(update):
-        await query.answer("Unauthorized", show_alert=True)
+        try:
+            await query.answer("Unauthorized", show_alert=True)
+        except Exception as e:
+            logger.warning(f"Failed to answer query: {e}")
         return
 
-    await query.answer()
+    try:
+        await query.answer()
+    except Exception as e:
+        logger.warning(f"Failed to answer query: {e}")
     data = query.data
     loop = asyncio.get_running_loop()
 

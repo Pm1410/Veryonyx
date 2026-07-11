@@ -112,7 +112,8 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
         if isinstance(tf_map, dict):
             for tf, path in tf_map.items():
                 if not os.path.exists(path):
-                    raise FileNotFoundError(f"Imagined latent file missing: {path}")
+                    _log.warning(f"Imagined latent file missing: {path}. Skipping...")
+                    continue
                 df = pd.read_csv(path)
                 arr = df.values.astype(np.float32)
                 if arr.shape[1] == 23:
@@ -135,21 +136,8 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
         obs_len=32,
         reward_shaping=True,
         bypass_ppo=False,
-        # Add other necessary params as needed
+        max_steps=5000,
     )
-
-    # Calculate input dimension for fusion encoder
-    first_sym = list(real_data.keys())[0]
-    all_timeframes = []
-    for tf_list in symbol_timeframes.values():
-        all_timeframes.extend(tf_list)
-    all_timeframes = list(set(all_timeframes))
-
-    real_feature_dim = sum(real_data[first_sym][tf].shape[1] for tf in all_timeframes) * 32
-    # Take dimensionality of latent vector from imagined data
-    any_symbol = next(iter(imagined_data))
-    any_tf = next(iter(imagined_data[any_symbol]))
-    imagined_dim = imagined_data[any_symbol][any_tf].shape[1]
 
     total_input_dim = env.observation_space.shape[0]
     _log.info(f"Fusion Encoder input dim: {total_input_dim}")
@@ -168,7 +156,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
     fusion_encoder.eval()
 
     # Initialize policy and value network (latent dim = 22)
-    policy = DreamerPPOPolicy(obs_dim=22, action_dim=3).to(env.device)
+    policy = DreamerPPOPolicy(obs_dim=22, action_dim=5).to(env.device)
     value_net = DreamerValueNet(22).to(env.device)
 
     optimizer_policy = torch.optim.Adam(policy.parameters(), lr=config["ppo"].get("lr", 3e-4))
@@ -185,7 +173,7 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
 
     import time
     start_time = time.time()
-    max_duration_seconds = 600  # 10 minutes
+    max_duration_seconds = 600  # 10 minutes training time limit
 
     # Training Loop
     for epoch in range(epochs):
@@ -197,6 +185,11 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
         _log.info(f"ENV RESET OBS SHAPE: {obs.shape}")
         done = False
         cumulative_loss = 0
+        step_count = 0
+        
+        optimizer_policy.zero_grad()
+        optimizer_value.zero_grad()
+        
         while not done:
             if time.time() - start_time > max_duration_seconds:
                 _log.warning("⏰ 10-minute training time limit reached mid-epoch! Forcefully ending step loop.")
@@ -223,27 +216,36 @@ def train_dreamer_ppo(agent_path: str, config: dict, agent_id=None, optuna_mode=
 
             reward = torch.tensor(reward, dtype=torch.float32, device=env.device)
 
-            # Compute policy loss using your reward shaping function
-            shaped_reward = reward_shaper.shape(latent, logits, latent, latent).detach()
+            # Compute policy loss using shaped environment reward
+            shaped_reward = torch.tensor(reward_shaper(reward.item()), dtype=torch.float32, device=env.device)
             scaled_reward = shaped_reward * 0.01  # example scale
             advantage = scaled_reward - value_net(latent).squeeze(-1).detach()
 
             ratio = (log_prob - log_prob.detach()).exp()  # Simplified as example
             surr1 = ratio * advantage
             surr2 = torch.clamp(ratio, 0.8, 1.2) * advantage
-            policy_loss = -torch.min(surr1, surr2).mean()
+            
+            entropy = dist.entropy().mean()
+            entropy_coef = 0.01
+            policy_loss = -torch.min(surr1, surr2).mean() - entropy_coef * entropy
 
             value_loss = F.mse_loss(value_net(latent).squeeze(-1), scaled_reward)
 
-            # Backprop and optimize
-            optimizer_policy.zero_grad()
-            optimizer_value.zero_grad()
+            # Backprop and optimize with gradient accumulation
+            (policy_loss / batch_size).backward()
+            (value_loss / batch_size).backward()
 
-            policy_loss.backward()
-            value_loss.backward()
-
-            optimizer_policy.step()
-            optimizer_value.step()
+            step_count += 1
+            if step_count % batch_size == 0 or done:
+                # Add gradient clipping to prevent exploding gradients
+                torch.nn.utils.clip_grad_norm_(policy.parameters(), max_norm=0.5)
+                torch.nn.utils.clip_grad_norm_(value_net.parameters(), max_norm=0.5)
+                
+                optimizer_policy.step()
+                optimizer_value.step()
+                
+                optimizer_policy.zero_grad()
+                optimizer_value.zero_grad()
 
             obs = next_obs
 

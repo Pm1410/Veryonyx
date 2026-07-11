@@ -22,6 +22,11 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 os.chdir(PROJECT_ROOT)
 
+from models.predictive_models.deep_utils import (
+    FocalLoss, AsymmetricFocalLoss, get_purged_cv_splits, make_class_weights, load_and_fuse_features,
+    tta_predict,
+)
+
 warnings.filterwarnings("ignore", category=UserWarning)
 logging.basicConfig(level=logging.INFO, format='[%(asctime)s] 🌌 %(levelname)s: %(message)s')
 optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -177,6 +182,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
                 val_loss += loss.item() * xb.size(0)
 
         val_loss /= len(val_loader.dataset)
+        logging.info(f"  Epoch {epoch+1}/{epochs} - Train Loss: {train_loss / len(train_loader.dataset):.4f} - Val Loss: {val_loss:.4f}")
 
         if val_loss < best_loss:
             best_loss = val_loss
@@ -190,7 +196,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
     return best_state, best_loss
 
 
-def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_trials=15, n_splits=4):
+def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_trials=15, n_splits=3):
     logging.info(f"\n🚀 Forging Limit-Pushing Augmented Neural ODE Deep Ensemble for {symbol}-{interval}")
 
     data_path = f"data/{symbol}/{interval}/labeled.parquet"
@@ -199,41 +205,20 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
         return
 
     df = pd.read_parquet(data_path)
-    df = df[df["target"].isin([0, 1, 2])].dropna().reset_index(drop=True)
-    # Only cast numeric columns to float32 — avoids crashing on stray datetime/string columns
-    # (e.g. a 'datetime' column present in some symbols' labeled.parquet)
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    df[numeric_cols] = df[numeric_cols].astype(np.float32)
-    
-    # Build feature list from ONLY numeric columns — prevents any stray string/datetime column
-    # from reaching StandardScaler. The name-based exclusion list handles target/meta columns.
-    _exclude = {
-        "timestamp", "target", "target_3class", "target_binary", "symbol", "future_return",
-        "tp_hit", "sl_hit", "meta_action", "reward", "pnl", "conf_score", "tp_price", "sl_price",
-        "hit_both", "target_hit", "stop_hit", "tp_return", "sl_return", "ehp"
-    }
-    features = [
-        c for c in numeric_cols
-        if c not in _exclude and not c.startswith("pad_")
-    ]
-    
-    X_raw, y_raw = df[features].values, df["target"].astype(int).values
-    scaler = StandardScaler()
-    X = scaler.fit_transform(X_raw)
-    
-    timestamps = df["timestamp"].values[seq_len:]
-    X_seq = np.stack([X[i:i+seq_len] for i in range(len(X) - seq_len)])
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+
+    # ── SSL normalization + raw feature fusion ─────────────────────────────────
+    X_fused, y_all, ts_series, _ = load_and_fuse_features(symbol, interval, df)
+    y_raw = y_all
+    timestamps = ts_series.values[seq_len:]
+    X_seq = np.stack([X_fused[i:i + seq_len] for i in range(len(X_fused) - seq_len)])
     y_seq = y_raw[seq_len:]
-    
-    # Class weights computed from actual distribution (class 2 is severely underrepresented)
-    from sklearn.utils.class_weight import compute_class_weight
-    classes = np.unique(y_seq)
-    cw_vals = compute_class_weight("balanced", classes=classes, y=y_seq)
-    class_weights = torch.tensor(
-        [cw_vals[i] if i < len(cw_vals) else 1.0 for i in range(3)],
-        dtype=torch.float32
-    ).to(DEVICE)
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
+
+    # ── Focal Loss (replaces weighted CE) ────────────────────────────────────
+    # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE),
+    # Long/Short get gamma_neg=4 (hard-example focus). neutral_weight=2.0.
+    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=2.0)
 
     # === OPTUNA ARCHITECTURE TUNING ===
     HPO_MAX_SAMPLES = 15000
@@ -256,7 +241,7 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
             "batch_size": trial.suggest_categorical("batch_size", [512, 1024]) # Huge batches mitigate solver instancing
         }
 
-        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=20)
+        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=120)
         cv_losses = []
 
         for tr_idx, va_idx in splits:
@@ -288,7 +273,7 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
     logging.info(f"🏆 Best ODE-Transformer Topology:\n{best_params}")
 
     # === DEEP OOF ENSEMBLING + MC DROPOUT EVALUATION ===
-    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=20)
+    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=120 + seq_len)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/neuralode_ensemble"
     os.makedirs(models_dir, exist_ok=True)
@@ -311,11 +296,12 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
         val_loader = DataLoader(TimeSeriesDataset(X_va, y_va), batch_size=best_params["batch_size"]*2)
 
         model = AugmentedODETransformer(X_seq.shape[2], best_params, seq_len=seq_len).to(DEVICE)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=best_params["lr"])
+        lr_rate = min(best_params["lr"], 8e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr_rate)
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
 
         logging.info(f"Training Continuous Sequence Flow Fold {fold+1}/{n_splits}...")
-        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs=15, patience=3)
+        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs=35, patience=7)
         
         if best_state is None:
             logging.error(f"❌ ODE Exploded on Fold {fold+1}, bypassing...")
@@ -324,28 +310,12 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=12, n_tri
         model.load_state_dict(best_state)
         torch.save(best_state, f"{models_dir}/ode_fold_{fold}.pt")
         
-        # === Monte Carlo (MC) Dropout Inference for Epistemic Extraction ===
+        # OOF Predictions with TTA (5 augmented passes — replaces MC dropout)
+        # TTA gives structured variance reduction vs random MC pass averaging
         model.eval()
-        for m in model.modules():
-            if isinstance(m, nn.Dropout): m.train() # Force dropout active during verification!
-            
-        fold_probs = []
-        with torch.no_grad():
-            for xb, _ in val_loader:
-                xb = xb.to(DEVICE)
-                mc_evals = [torch.softmax(model(xb), dim=1) for _ in range(5)] # Extracting 5 probabilistic dimensions
-                out = torch.stack(mc_evals).mean(0).cpu().numpy()
-                fold_probs.append(out)
-                
-        fold_probs = np.concatenate(fold_probs)
-        oof_probs[va_idx] = fold_probs
+        oof_probs[va_idx] = tta_predict(model, val_loader, DEVICE, n_aug=4)
 
     logging.info(f"✅ Deep Neural ODE Models exported safely to {models_dir}")
-
-    # Save scaler for reproducible inference (must match training normalization)
-    import joblib
-    joblib.dump(scaler, f"{models_dir}/scaler.pkl")
-    logging.info(f"✅ Saved StandardScaler → {models_dir}/scaler.pkl")
 
     # === EVALUATION ===
     eval_idx_all = np.concatenate([idx for _, idx in splits])
@@ -376,12 +346,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--trials", type=int, default=15)
-    parser.add_argument("--splits", type=int, default=4)
+    parser.add_argument("--trials", type=int, default=8)
+    parser.add_argument("--splits", type=int, default=3)
+    parser.add_argument("--seq_len", type=int, default=36, help="Sequence length (36=9h of 15m bars; longer is slow due to ODE integration)")
     args = parser.parse_args()
 
     for sym in args.symbols:
         try:
-            train_neuralode_organism(sym, args.interval, n_trials=args.trials, n_splits=args.splits)
+            train_neuralode_organism(sym, args.interval, seq_len=args.seq_len, n_trials=args.trials, n_splits=args.splits)
         except Exception as e:
             logging.error(f"❌ Error training {sym}: {e}", exc_info=True)

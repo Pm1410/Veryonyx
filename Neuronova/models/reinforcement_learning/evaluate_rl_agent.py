@@ -73,7 +73,7 @@ def load_df_dict(symbols, timeframes, data_folder="Neuronova/data", filename="la
                 print(f"❌ Error loading {symbol}-{tf}: {e}")
     return df_dict
 
-def load_dreamer_policy(path, obs_dim=22, action_dim=3, device="cuda"):
+def load_dreamer_policy(path, obs_dim=22, action_dim=5, device="cuda"):
     policy = DreamerPPOPolicy(obs_dim=obs_dim, action_dim=action_dim).to(device)
     state_dict = torch.load(path, map_location=device)
     policy.load_state_dict(state_dict)
@@ -81,7 +81,7 @@ def load_dreamer_policy(path, obs_dim=22, action_dim=3, device="cuda"):
     return policy
 
 def run_episode(args):
-    symbols, interval, ep, model_path, reward_shaping = args
+    symbols, interval, ep, model_path, reward_shaping, max_steps = args
     if isinstance(symbols, str):
         symbols = [symbols]
 
@@ -127,7 +127,7 @@ def run_episode(args):
         fusion_encoder.load_state_dict(torch.load(fusion_path, map_location=device))
     fusion_encoder.eval()
 
-    policy = load_dreamer_policy(model_path, obs_dim=22, action_dim=3, device=device)
+    policy = load_dreamer_policy(model_path, obs_dim=22, action_dim=5, device=device)
     
     obs = env.reset()
     if isinstance(obs, tuple):
@@ -140,7 +140,8 @@ def run_episode(args):
     t0 = time.time()
 
     # Episode loop
-    while not done and step_count < STEP_CAP:
+    step_limit = max_steps if max_steps is not None else STEP_CAP
+    while not done and step_count < step_limit:
         obs_tensor = torch.tensor(obs, dtype=torch.float32).unsqueeze(0).to(device)
         with torch.no_grad():
             latent_obs = fusion_encoder(obs_tensor)
@@ -188,15 +189,15 @@ def run_episode(args):
         "initial_equity": 1000,
     }
 
-def evaluate_rl(symbols=SYMBOLS, intervals=INTERVALS, model_path=MODEL_PATH, episodes=EPISODES, reward_shaping=False):
-    _log.info(f"🧪 Evaluating PPO RL Agent: symbols={symbols}, intervals={intervals}, episodes={episodes}, shaping={reward_shaping}")
+def evaluate_rl(symbols=SYMBOLS, intervals=INTERVALS, model_path=MODEL_PATH, episodes=EPISODES, reward_shaping=False, max_steps=None):
+    _log.info(f"🧪 Evaluating PPO RL Agent: symbols={symbols}, intervals={intervals}, episodes={episodes}, shaping={reward_shaping}, max_steps={max_steps}")
     os.makedirs(os.path.dirname(DETAILED_PATH), exist_ok=True)
     os.makedirs(os.path.dirname(SUMMARY_PATH), exist_ok=True)
 
     tasks = []
     for interval in intervals:
         for ep in range(episodes):
-            tasks.append((symbols, interval, ep, model_path, reward_shaping))
+            tasks.append((symbols, interval, ep, model_path, reward_shaping, max_steps))
             
     ctx = mp.get_context('spawn')
     max_eval_processes = min(2, len(tasks)) # Safe limit for 8GB VRAM
@@ -237,12 +238,18 @@ def evaluate_rl(symbols=SYMBOLS, intervals=INTERVALS, model_path=MODEL_PATH, epi
     summary_df.to_csv(SUMMARY_PATH, index=False)
     _log.success(f"Updated summary at {SUMMARY_PATH}")
 
-    offset = 0.0
+    offset = 1000.0
     for rec in records:
         curve = rec.get("equity_curve", [])
         if curve:
-            adjusted_curve = (np.array(curve) + offset).tolist()
-            all_equity_curve.extend(adjusted_curve)
+            # curve starts at 1000.0, so we subtract 1000.0 before adding offset
+            # to ensure a seamless connection between episodes
+            adjusted_curve = (np.array(curve) - 1000.0 + offset).tolist()
+            if not all_equity_curve:
+                all_equity_curve.extend(adjusted_curve)
+            else:
+                # drop the first element to avoid duplicate timestamps at the seam
+                all_equity_curve.extend(adjusted_curve[1:])
             offset = all_equity_curve[-1]
         all_actions.extend(rec.get("actions", []))
         all_rewards.extend(rec.get("rewards", []))

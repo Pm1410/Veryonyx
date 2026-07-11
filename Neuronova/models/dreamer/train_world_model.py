@@ -68,6 +68,7 @@ def train_world_model_for(symbol: str, timeframe: str):
         return
 
     df = df.select_dtypes(include=[np.number]).dropna()
+    df = df.astype(np.float32)
     original_dim = df.shape[1]
 
     if original_dim > RAW_INPUT_DIM:
@@ -87,17 +88,30 @@ def train_world_model_for(symbol: str, timeframe: str):
             _log.debug(f"[SKIP] Encoder not found: {encoder_path}")
             return
 
-        encoder = SSLTransformerEncoder(input_dim=RAW_INPUT_DIM, latent_dim=ENCODED_DIM).to("cpu")
-
+        from models.ssl_encoder import load_ssl_encoder
         try:
-            encoder.load_state_dict(torch.load(encoder_path, map_location="cpu", weights_only=True))
+            encoder = load_ssl_encoder(
+                encoder_path,
+                input_dim=RAW_INPUT_DIM,
+                model_dim=config["encoder"].get("model_dim", 64),
+                nhead=config["encoder"].get("nhead", 4),
+                num_layers=config["encoder"].get("num_layers", 2),
+                latent_dim=ENCODED_DIM,
+                device="cpu"
+            )
+            chk_input_dim = encoder.input_proj.in_features
+            if obs.shape[1] > chk_input_dim:
+                obs = obs[:, :chk_input_dim]
+            elif obs.shape[1] < chk_input_dim:
+                pad = torch.zeros((obs.shape[0], chk_input_dim - obs.shape[1]), dtype=obs.dtype, device=obs.device)
+                obs = torch.cat([obs, pad], dim=1)
         except Exception as e:
             _log.debug(f"[SKIP] Encoder load error: {e}")
             return
 
         encoder.eval()
         with torch.no_grad():
-            obs_cpu = obs.unsqueeze(1).to("cpu")     # [B, 1, 232]
+            obs_cpu = obs.unsqueeze(1).to("cpu")     # [B, 1, chk_input_dim]
             encoded = encoder(obs_cpu).squeeze(1)    # [B, 128]
             obs = encoded.to(DEVICE)
 
@@ -146,6 +160,6 @@ def train_world_model_for(symbol: str, timeframe: str):
 # === Entry Point ===
 if __name__ == "__main__":
     for entry in SYMBOLS:
-        symbol = entry["symbol"]
-        timeframe = entry["timeframe"]
+        symbol = entry["symbol"] if isinstance(entry, dict) else entry
+        timeframe = entry["timeframe"] if isinstance(entry, dict) else "15m"
         train_world_model_for(symbol, timeframe)

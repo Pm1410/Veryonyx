@@ -52,7 +52,7 @@ from Neuronova.execution.live_features import build_live_feature_row, get_all_pr
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 # BTC conf=0.75 validated (with Darwin RL): post-2024 PF 2.51, max DD 2.2%
-REGIME_THRESHOLDS = {0: 0.75, 1: 0.75, 2: 0.75}
+REGIME_THRESHOLDS = {0: 0.60, 1: 0.60, 2: 0.60}
 FEE = 0.0002            # 0.02% per side (Bybit maker fee via Limit orders)
 SYMBOL = "BTCUSDT"
 INTERVAL = "15m"
@@ -764,15 +764,8 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
 
             confidence       = max(prob_up, prob_down)
             direction_signal = 1 if prob_up > prob_down else -1
-            # BTC: 0.75 uniform (validated with Darwin PPO: 2.51 PF, 2.2% DD)
-            # SOL: 0.82 (validated pre/post 2024: ~4.1 PF both sides)
-            # ETH: 0.60 (validated pre/post 2024: 3.96/4.46 PF, <4% DD)
-            if symbol == "SOLUSDT":
-                threshold = 0.82
-            elif symbol == "ETHUSDT":
-                threshold = 0.60
-            else:
-                threshold = REGIME_THRESHOLDS.get(regime, 0.75)
+            # Use uniform 0.60 threshold across all assets from REGIME_THRESHOLDS
+            threshold = REGIME_THRESHOLDS.get(regime, 0.60)
 
             # Update telemetry with last_inference details
             last_inference = {
@@ -902,25 +895,40 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
             elif not circuit_breaker.should_trade():
                 rejection_reason = "Circuit Breaker active"
             else:
+                min_rr = 2.0
                 # Symbol-specific overrides
-                if symbol == "SOLUSDT":
-                    # Extreme trading requested: Removed Veil-R gates
-                    # Just use confidence threshold
-                    entry_allowed = (confidence >= 0.78)
+                if symbol in ["SOLUSDT", "ETHUSDT", "BTCUSDT", "BNBUSDT", "AVAXUSDT", "DOGEUSDT"]:
+                    # Compute rolling volume percentile
+                    vol_pct_series = df_features["volume"].rolling(120).rank(pct=True)
+                    current_vol_pct = float(vol_pct_series.iloc[-1])
                     
-                    if not entry_allowed:
-                        rejection_reason = f"SOLUSDT extreme gate failed (confidence {confidence:.2f} < 0.78)"
-                        print(f"⏳ {rejection_reason}")
-                elif symbol == "ETHUSDT":
-                    # Extreme trading requested: No 1H trend alignment, pure confidence
-                    entry_allowed = (confidence >= 0.65)
-                    if not entry_allowed:
-                        rejection_reason = f"ETHUSDT extreme gate failed (confidence {confidence:.2f} < 0.65)"
-                        print(f"⏳ {rejection_reason}")
+                    # Fetch rolling open interest percentile
+                    try:
+                        oi_history = public_exchange.fetch_open_interest_history(symbol, interval, limit=200)
+                        oi_values = [float(o["openInterestAmount"]) for o in oi_history]
+                        oi_df = pd.Series(oi_values)
+                        oi_pct_series = oi_df.pct_change().rolling(120).rank(pct=True)
+                        current_oi_pct = float(oi_pct_series.iloc[-1])
+                    except Exception as e:
+                        print(f"⚠️ Failed to fetch open interest: {e}")
+                        current_oi_pct = 0.0  # fallback to let it pass
+                    
+                    # Veil-R constraints bypassed per user request
+                    conf_thresh = 0.60
+                    
+                    if confidence < conf_thresh:
+                        rejection_reason = f"Low confidence ({confidence:.2f} < {conf_thresh:.2f})"
+                        print(f"⏳ Low confidence block: {symbol} conf={confidence:.2f} < thresh={conf_thresh:.2f}")
+                    else:
+                        # is_veil_ok = (current_vol_pct > vol_thresh) and (current_oi_pct < oi_thresh)
+                        # is_bull_grind = ...
+                        # entry_allowed = is_veil_ok or is_bull_grind
+                        entry_allowed = True
+                        if not entry_allowed:
+                            rejection_reason = f"{symbol} gates failed (veil bypassed)"
+                            print(f"⏳ {rejection_reason}")
                 else:
-                    thresholds = REGIME_THRESHOLDS
-                    min_rr = 2.0
-                    threshold = thresholds.get(regime, 0.65)
+                    threshold = 0.60
                     
                     # Signal Stacking (HTF Trend Filter)
                     close_1h = float(features.get("close_1h", price))
@@ -937,25 +945,14 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                 if not rejection_reason:
                     direction = direction_signal
                     
-                    if symbol == "SOLUSDT":
-                        tp_pct = 0.025
-                        sl_pct = 0.005
-                        rr = 5.0
-                        trend_aligned_4h = False
-                    elif symbol == "ETHUSDT":
-                        tp_pct = 0.020
-                        sl_pct = 0.005
-                        rr = 4.0
-                        trend_aligned_4h = False
-                    else:
-                        tp_pct, sl_pct, rr = compute_tpsl(features, direction=direction, price=price, symbol=symbol, interval=interval)
+                    tp_pct, sl_pct, rr = compute_tpsl(features, direction=direction, price=price, symbol=symbol, interval=interval)
+                    
+                    # 4h alignment for Dynamic TP Extension
+                    close_4h = float(features.get("close_4h", price))
+                    ema_4h   = float(features.get("ema_50_4h", price))
+                    trend_aligned_4h = (direction_signal == 1 and close_4h > ema_4h) or (direction_signal == -1 and close_4h < ema_4h)
                         
-                        # 4h alignment for Dynamic TP Extension
-                        close_4h = float(features.get("close_4h", price))
-                        ema_4h   = float(features.get("ema_50_4h", price))
-                        trend_aligned_4h = (direction_signal == 1 and close_4h > ema_4h) or (direction_signal == -1 and close_4h < ema_4h)
-                        
-                    if tp_pct is None or rr is None or (symbol != "SOLUSDT" and rr < min_rr):
+                    if tp_pct is None or rr is None or rr < min_rr:
                         if rr is not None:
                             print(f"⏳ R:R Gate block: {symbol} Computed R:R {rr:.2f} < {min_rr}")
                             rejection_reason = f"Poor R:R ({rr:.2f} < {min_rr})"
@@ -966,7 +963,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                         # ── Strategy 1: Dynamic TP Extension ─────────────────
                         # When all 3 timeframes align (15m + 1h + 4h), extend TP by 1.4×
                         # SL is unchanged — zero additional downside risk
-                        if symbol != "SOLUSDT" and trend_aligned_4h:
+                        if trend_aligned_4h:
                             tp_pct = tp_pct * 1.4
                             print(f"🚀 Triple-stack confirmed (15m+1h+4h)! TP extended to {tp_pct:.3%}")
 
@@ -980,7 +977,7 @@ def run_paper_trading(symbol: str = SYMBOL, interval: str = INTERVAL) -> None:
                         base_cap = 0.25 if regime in (0, 2) else 0.20
                         max_kelly = base_cap * 0.5 if transition_prob > 0.35 else base_cap
                         
-                        if symbol in ["SOLUSDT", "ETHUSDT"]:
+                        if symbol in ["SOLUSDT", "ETHUSDT", "BTCUSDT"]:
                             RISK_PER_TRADE = 0.0048
                             size_mult = 0.0
                             CONFIDENCE_TIERS = {0.80: 1.0, 0.65: 0.75, 0.55: 0.50, 0.45: 0.30}
