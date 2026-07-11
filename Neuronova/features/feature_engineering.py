@@ -164,10 +164,13 @@ def build_all_features(
                 if timeframe.endswith('m'): tf_mins = int(timeframe[:-1])
                 elif timeframe.endswith('h'): tf_mins = int(timeframe[:-1]) * 60
                 elif timeframe.endswith('d'): tf_mins = int(timeframe[:-1]) * 1440
+                c_8h = max(1, int(480 / tf_mins))
                 c_24h = max(1, int(1440 / tf_mins))
                 c_72h = max(1, int(4320 / tf_mins))
                 
                 # --- NEW TIER 1 FUNDING FEATURES ---
+                df['funding_rate_rolling_mean_8h'] = df['funding_rate'].rolling(c_8h).mean().bfill()
+                df['funding_rate_rolling_std_8h'] = df['funding_rate'].rolling(c_8h).std().bfill().fillna(1e-8)
                 df['funding_rate_rolling_mean_24h'] = df['funding_rate'].rolling(c_24h).mean().bfill()
                 df['funding_rate_rolling_std_24h'] = df['funding_rate'].rolling(c_24h).std().bfill().fillna(1e-8)
                 df['funding_rate_zscore_24h'] = (df['funding_rate'] - df['funding_rate_rolling_mean_24h']) / (df['funding_rate_rolling_std_24h'] + 1e-8)
