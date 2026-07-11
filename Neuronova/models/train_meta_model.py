@@ -248,21 +248,19 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
             X["consensus_pred"] = np.argmax(X[["consensus_prob_down", "consensus_prob_neut", "consensus_prob_up"]].fillna(1/3).values, axis=1)
             X["consensus_confidence"] = X[["consensus_prob_down", "consensus_prob_neut", "consensus_prob_up"]].fillna(1/3).max(axis=1)
         
-        # Lag features: previous 1, 2, 4, 8, 16 bars' consensus predictions
-        # These directly exploit the 0.673 label autocorrelation
-        lag_source_cols = [c for c in ["consensus_prob_down", "consensus_prob_up", "consensus_prob_neut", "consensus_pred", "consensus_confidence"] if c in X.columns]
-        for lag in [1, 2, 4, 8, 16]:
-            for col in lag_source_cols:
-                X[f"{col}_lag{lag}"] = X[col].shift(lag)
+        # Lag features: Removed to prevent temporal leakage (Phase 5)
+        # for lag in [1, 2, 4, 8, 16]:
+        #     for col in lag_source_cols:
+        #         X[f"{col}_lag{lag}"] = X[col].shift(lag)
         
-        # Rolling agreement: how many consecutive bars do models agree?
-        if "consensus_pred" in X.columns:
-            for window in [4, 8, 16]:
-                X[f"consensus_agreement_{window}b"] = (
-                    X["consensus_pred"].shift(1).rolling(window).apply(
-                        lambda x: (x == x[-1]).mean() if len(x) > 0 else 0.5
-                    )
-                )
+        # Rolling agreement: Removed to prevent temporal leakage (Phase 5)
+        # if "consensus_pred" in X.columns:
+        #     for window in [4, 8, 16]:
+        #         X[f"consensus_agreement_{window}b"] = (
+        #             X["consensus_pred"].shift(1).rolling(window).apply(
+        #                 lambda x: (x == x[-1]).mean() if len(x) > 0 else 0.5
+        #             )
+        #         )
         
         # Model disagreement (entropy-like measure)
         if prob_down_cols and prob_up_cols:
