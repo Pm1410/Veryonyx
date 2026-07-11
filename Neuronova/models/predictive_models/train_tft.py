@@ -61,7 +61,7 @@ if torch.cuda.is_available():
 #  PURGED EXPANDING-WINDOW CV (with embargo)
 # ============================================================
 
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=40):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples * 0.8)), np.arange(int(n_samples * 0.8), n_samples))]
 

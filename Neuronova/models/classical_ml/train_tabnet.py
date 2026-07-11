@@ -52,7 +52,7 @@ torch.manual_seed(SEED)
 #  PURGED CV (with embargo)
 # ============================================================
 
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples * 0.8)), np.arange(int(n_samples * 0.8), n_samples))]
 
@@ -151,7 +151,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
         }
 
         # Fast CV for tuning
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=32)
         cv_scores = []
 
         for tr_idx, va_idx in splits:
@@ -201,7 +201,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
     logging.info(f"🏆 Best TabNet Params:\n{json.dumps({k:str(v) for k,v in best_params.items()}, indent=4)}")
 
     # === FINAL ENSEMBLE ===
-    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
+    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=32)
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/tabnet_ensemble"
     os.makedirs(models_dir, exist_ok=True)
 

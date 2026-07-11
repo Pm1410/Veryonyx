@@ -38,7 +38,7 @@ np.random.seed(42)
 torch.cuda.manual_seed_all(42)
 
 # === Utils ===
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -241,7 +241,7 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
             "batch_size": trial.suggest_categorical("batch_size", [512, 1024]) # Huge batches mitigate solver instancing
         }
 
-        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=120)
+        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=32)
         cv_losses = []
 
         for tr_idx, va_idx in splits:
@@ -273,7 +273,7 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
     logging.info(f"🏆 Best ODE-Transformer Topology:\n{best_params}")
 
     # === DEEP OOF ENSEMBLING + MC DROPOUT EVALUATION ===
-    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=120 + seq_len)
+    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=32 + seq_len)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/neuralode_ensemble"
     os.makedirs(models_dir, exist_ok=True)

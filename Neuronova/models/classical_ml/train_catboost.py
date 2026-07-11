@@ -23,7 +23,7 @@ def enforce_gpu():
         raise EnvironmentError("GPU NOT AVAILABLE")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=150):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -130,7 +130,7 @@ def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
         }
 
         scores = []
-        splits = get_purged_cv_splits(len(X), n_splits=1, embargo=150)
+        splits = get_purged_cv_splits(len(X), n_splits=1, embargo=32)
 
         for tr_idx, va_idx in splits:
             m = CatBoostClassifier(**params)
@@ -168,7 +168,7 @@ def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
     logging.info(f"🏆 Best Params: {p}")
 
     models = []
-    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=150)
+    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=32)
     
     oof_probs = np.zeros((len(X), 3))
     

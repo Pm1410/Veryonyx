@@ -28,7 +28,7 @@ logging.basicConfig(level=logging.INFO, format='[%(asctime)s] 👑 %(levelname)s
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 # === Utils ===
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=150):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     # Enforce minimum 150-bar embargo to handle label autocorrelation
     embargo = max(embargo, 150)
     if n_samples < 500:
@@ -73,9 +73,6 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
         "tcn_ssl_ensemble_oof.parquet",
         "transformer_ssl_adv_oof.parquet",
         "augmentedode_transformer_oof.parquet",
-        "regime_hmm_oof.parquet",
-        "darwin_0_oof.parquet",
-        "dreamer_oof.parquet",
         "ngboost_ensemble_oof.parquet",
         "tabnet_ensemble_oof.parquet",
     ]
@@ -371,7 +368,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         }
 
         # Fast 2-fold tuning on training subsample
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=150)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=32)
         scores = []
 
         for tr_idx, va_idx in splits:
@@ -416,7 +413,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
     logging.info(f"🏆 The King has finalized its mental architecture:\n{best_params}")
 
     # Full Purged OOF Ensembling on X_train
-    splits = get_purged_cv_splits(len(X_train), n_splits=n_splits, embargo=150)
+    splits = get_purged_cv_splits(len(X_train), n_splits=n_splits, embargo=32)
     
     out_dir = f"models/trained/Assets/{symbol}/{interval}/Meta King/meta_king"
     os.makedirs(out_dir, exist_ok=True)

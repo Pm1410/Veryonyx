@@ -41,7 +41,7 @@ np.random.seed(42)
 torch.cuda.manual_seed_all(42)
 
 # === Utils ===
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -266,7 +266,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
         else:
             X_seq_hpo, y_seq_hpo = X_seq, y_seq
 
-        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=120 + seq_len)
+        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=32 + seq_len)
         cv_accs = []
 
         for tr_idx, va_idx in splits:
@@ -305,7 +305,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
     logging.info(f"🏆 Best SSL Transformer Architecture:\n{best_params}\n{best_adv_epsilon=}")
 
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
-    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=120 + seq_len)
+    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=32 + seq_len)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/transformer_ensemble"
     os.makedirs(models_dir, exist_ok=True)

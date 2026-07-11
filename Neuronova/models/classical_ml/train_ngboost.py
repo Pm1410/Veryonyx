@@ -52,7 +52,7 @@ def enforce_gpu():
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
 # === Utils ===
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -94,6 +94,11 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
     df.set_index("timestamp", inplace=True)
     df = df.sort_index()
+    # 18-Month Recency Cutoff
+    cutoff_date = df.index.max() - pd.DateOffset(months=18)
+    df = df[df.index > cutoff_date]
+    logging.info(f"Applied 18-month recency cutoff. Rows remaining: {len(df)}")
+
     
     y = df["target"].astype(int).values
     dist = pd.Series(y).value_counts(normalize=True).sort_index()
@@ -154,7 +159,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
         ngb_minibatch = trial.suggest_float("ngb_minibatch", 0.5, 1.0)
 
         # Fast tuning explicitly isolated with an embargo
-        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=20)
+        splits = get_purged_cv_splits(len(X_hpo), n_splits=2, embargo=32)
         cv_scores = []
         
         for tr_idx, va_idx in splits:
@@ -208,7 +213,7 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
     logging.info(f"🏆 Best Natural Gradient / Deep XGB Architecture:\n{best_params}")
 
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
-    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=20)
+    splits = get_purged_cv_splits(len(X), n_splits=n_splits, embargo=32)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/ngboost_ensemble"
     os.makedirs(models_dir, exist_ok=True)

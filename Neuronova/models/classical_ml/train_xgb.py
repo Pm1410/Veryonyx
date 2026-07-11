@@ -28,7 +28,7 @@ def enforce_gpu():
         raise EnvironmentError("GPU not available. This script requires GPU for XGBoost hist tree method.")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -85,6 +85,11 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df.set_index("timestamp", inplace=True)
     
     df = df.sort_index()
+    # 18-Month Recency Cutoff
+    cutoff_date = df.index.max() - pd.DateOffset(months=18)
+    df = df[df.index > cutoff_date]
+    logging.info(f"Applied 18-month recency cutoff. Rows remaining: {len(df)}")
+
     
     df = add_regime(df)
     y = df["target"].astype(int)
@@ -160,7 +165,7 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=30, n_sp
                 "n_estimators": trial.suggest_int("n_estimators", 500, 3000)
             }
 
-            splits = get_purged_cv_splits(len(Xr), n_splits=2, embargo=20)
+            splits = get_purged_cv_splits(len(Xr), n_splits=2, embargo=32)
             scores = []
 
             for tr_idx, va_idx in splits:
@@ -204,7 +209,7 @@ def train_xgb_council_member(symbol="BTCUSDT", interval="15m", n_trials=30, n_sp
         
         logging.info(f"🏆 Best XGBoost params discovered for Regime {r}:\n{json.dumps(best_params, indent=4)}")
 
-        splits = get_purged_cv_splits(len(Xr), n_splits=regime_splits, embargo=20)
+        splits = get_purged_cv_splits(len(Xr), n_splits=regime_splits, embargo=32)
         
         models[r] = []
         regime_importances = []

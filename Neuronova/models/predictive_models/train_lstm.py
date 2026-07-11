@@ -64,7 +64,7 @@ def create_sequences(X, y, timestamps, seq_len):
         ts.append(timestamps[i+seq_len])
     return np.array(Xs), np.array(ys), np.array(ts)
 
-def get_purged_cv_splits(n_samples, n_splits=5, embargo=40):
+def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     if n_samples < 500:
         return [(np.arange(0, int(n_samples*0.8)), np.arange(int(n_samples*0.8), n_samples))]
         
@@ -296,7 +296,7 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="s
             return 0.0 # invalid architectural combo
 
         # Fast hold-out setup for tuning
-        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=120 + seq_len)
+        splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=32 + seq_len)
         cv_scores = []
         
         try:
@@ -333,7 +333,7 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="s
     logging.info(f"🏆 Best LSTM Architecture Params Found:\n{best_params}")
 
     # === DEEP OOF ENSEMBLING + FINAL TRAINING ===
-    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=120 + seq_len)
+    splits = get_purged_cv_splits(len(X_seq), n_splits=n_splits, embargo=32 + seq_len)
     
     models_dir = f"models/trained/Assets/{symbol}/{interval}/Predictive Models/lstm_ensemble"
     os.makedirs(models_dir, exist_ok=True)

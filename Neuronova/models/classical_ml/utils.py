@@ -9,7 +9,7 @@ def enforce_gpu():
         raise EnvironmentError("GPU NOT AVAILABLE")
     os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
-def get_purged_cv_splits(X, n_splits=5, embargo=150):
+def get_purged_cv_splits(X, n_splits=5, embargo=32):
     """Expanding window time-series split with an embargo carefully preventing data leaks."""
     embargo = max(embargo, 150)
     n_samples = len(X)
