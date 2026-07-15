@@ -1,0 +1,34 @@
+{
+    "symbol": "SOLUSDT",
+    "interval": "15m",
+    "optimized_at": "2026-06-04T06:48:01.845384Z",
+    "backtest_window_candles": 18684,
+    "performance": {
+        "n_trades": 308,
+        "win_rate": 0.5162,
+        "profit_factor": 2.4754,
+        "total_return": 0.0707,
+        "max_drawdown": -0.0322,
+        "sharpe": 11.5088,
+        "avg_winner": 0.021955,
+        "avg_loser": -0.009464
+    },
+    "atr_multipliers": {
+        "bearish": {
+            "sl": 1.5,
+            "tp": 4.0
+        },
+        "neutral": {
+            "sl": 1.5,
+            "tp": 4.0
+        },
+        "bullish": {
+            "sl": 1.5,
+            "tp": 4.0
+        }
+    },
+    "trailing": {
+        "activation_fraction": 0.5,
+        "floor_fraction": 0.3
+    }
+}

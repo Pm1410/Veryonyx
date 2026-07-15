@@ -76,22 +76,6 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
         
     return splits
 
-def add_regime(df):
-    df["vol"] = df["close"].pct_change().rolling(50, min_periods=50).std()
-    df["ema_fast"] = df["close"].ewm(span=20, min_periods=20).mean()
-    df["ema_slow"] = df["close"].ewm(span=100, min_periods=100).mean()
-    df.dropna(subset=["vol", "ema_fast", "ema_slow"], inplace=True)
-
-    df["regime"] = np.select(
-        [
-            (df.ema_fast > df.ema_slow) & (df.vol < df.vol.median()),
-            (df.ema_fast < df.ema_slow) & (df.vol < df.vol.median()),
-        ],
-        [0, 1],
-        default=2
-    )
-    return df
-
 def load_data(symbol="BTCUSDT", interval="15m"):
     path = f"data/{symbol}/{interval}/labeled.parquet"
     if not os.path.exists(path):
@@ -104,15 +88,7 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df = df[df["target"].isin([0, 1, 2])].replace([np.inf, -np.inf], np.nan).dropna()
     df.set_index("timestamp", inplace=True)
     df = df.sort_index()
-    # 18-Month Recency Cutoff
-    cutoff_date = df.index.max() - pd.DateOffset(months=18)
-    df = df[df.index > cutoff_date]
-    logging.info(f"Applied 18-month recency cutoff. Rows remaining: {len(df)}")
 
-    
-    df = add_regime(df)
-    df.dropna(inplace=True)
-    
     drop_cols = [
         "target_3class", "target_binary", "future_return",
         "tp_price", "sl_price", "tp_hit", "sl_hit",
@@ -124,7 +100,7 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     
     # Drop all-zero pad_* columns (96 zero-variance cols from SSL encoder padding)
     pad_cols = [c for c in df.columns if c.startswith("pad_")]
-    df = df.drop(columns=pad_cols)
+    df = df.drop(columns=[c for c in pad_cols if c in df.columns])
     
     import re
     df = df.rename(columns=lambda x: re.sub('[^A-Za-z0-9_]+', '', x))
@@ -138,12 +114,12 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df = df[numeric_cols]
     
     from sklearn.feature_selection import VarianceThreshold
-    feat_cols = [c for c in df.columns if c not in ["target", "regime"]]
+    feat_cols = [c for c in df.columns if c not in ["target"]]
     selector = VarianceThreshold(threshold=1e-8)
     selector.fit(df[feat_cols].values)
     valid_feats = np.array(feat_cols)[selector.get_support()].tolist()
     
-    final_cols = valid_feats + ["target", "regime"]
+    final_cols = valid_feats + ["target"]
     df_final = df[final_cols].copy()
     df_final['target'] = df_final['target'].astype(int)
     dist = pd.Series(df_final['target']).value_counts(normalize=True).sort_index()
@@ -152,7 +128,7 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     return df_final, valid_feats
 
 def train_node_max_potential(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=3):
-    logging.info(f"\n🚀 Forging Limit-Pushing Regime-wise NODE Organism for {symbol}_{interval}")
+    logging.info(f"\n🚀 Forging Limit-Pushing NODE Organism for {symbol}_{interval}")
     
     try:
         df, valid_feats = load_data(symbol, interval)
@@ -160,7 +136,6 @@ def train_node_max_potential(symbol="BTCUSDT", interval="15m", n_trials=10, n_sp
         logging.error(f"❌ Failed to load/validate {symbol}-{interval}: {e}")
         return
 
-    models = {}
     out_probs_all = []
     out_idx_all = []
     out_targets_all = []
@@ -168,154 +143,146 @@ def train_node_max_potential(symbol="BTCUSDT", interval="15m", n_trials=10, n_sp
     model_dir = f"models/trained/Assets/{symbol}/{interval}/Classical ML/node_ensemble"
     os.makedirs(model_dir, exist_ok=True)
 
-    for r in sorted(df["regime"].unique()):
-        logging.info(f"\n--- Processing Regime {r} ---")
-        df_r = df[df["regime"] == r].drop(columns=["regime"])
-        
-        if len(df_r) < 500:
-            logging.warning(f"Regime {r} has too few samples ({len(df_r)}). Skipping.")
-            continue
+    # Optuna HPO
+    HPO_MAX_SAMPLES = 15000
+    hpo_start = max(0, len(df) // 4)
+    df_hpo = df.iloc[hpo_start:hpo_start+HPO_MAX_SAMPLES]
+    embargo_size = max(20, len(df) // 500)
+    
+    def objective(trial):
+        params = {
+            "num_layers": trial.suggest_int("num_layers", 1, 2),
+            "num_trees": trial.suggest_categorical("num_trees", [128, 256]),
+            "depth": trial.suggest_int("depth", 3, 5),
+            "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True),
+            "batch_size": trial.suggest_categorical("batch_size", [128, 256]),
+        }
 
-        # Optuna HPO
-        HPO_MAX_SAMPLES = 15000
-        hpo_start = max(0, len(df_r) // 4)
-        df_hpo = df_r.iloc[hpo_start:hpo_start+HPO_MAX_SAMPLES]
-        embargo_size = max(20, len(df_r) // 500)
-        
-        def objective(trial):
-            params = {
-                "num_layers": trial.suggest_int("num_layers", 1, 2),
-                "num_trees": trial.suggest_categorical("num_trees", [128, 256]),
-                "depth": trial.suggest_int("depth", 3, 5),
-                "learning_rate": trial.suggest_float("learning_rate", 1e-4, 1e-2, log=True),
-                "batch_size": trial.suggest_categorical("batch_size", [128, 256]),
-            }
+        splits = get_purged_cv_splits(len(df_hpo), n_splits=1, embargo=embargo_size)
+        scores = []
 
-            splits = get_purged_cv_splits(len(df_hpo), n_splits=1, embargo=embargo_size)
-            scores = []
-
-            for tr_idx, va_idx in splits:
-                torch.cuda.empty_cache()
-                df_tr = df_hpo.iloc[tr_idx]
-                df_va = df_hpo.iloc[va_idx]
-
-                # Ensure all classes in train
-                for c in [0, 1, 2]:
-                    if c not in df_tr["target"].values:
-                        row = df_tr.iloc[[0]].copy()
-                        row["target"] = c
-                        df_tr = pd.concat([df_tr, row], ignore_index=True)
-
-                data_config = DataConfig(target=["target"], continuous_cols=valid_feats, categorical_cols=[], normalize_continuous_features=True)
-                trainer_config = TrainerConfig(batch_size=params["batch_size"], max_epochs=20, early_stopping_patience=3, checkpoints=None, accelerator=device_type)
-                optimizer_config = OptimizerConfig()
-                model_config = NodeConfig(task="classification", num_layers=params["num_layers"], num_trees=params["num_trees"], depth=params["depth"], learning_rate=params["learning_rate"])
-                
-                model = TabularModel(data_config=data_config, model_config=model_config, optimizer_config=optimizer_config, trainer_config=trainer_config, verbose=False)
-                
-                # Silence output
-                old_stdout = sys.stdout
-                old_stderr = sys.stderr
-                fit_ok = False
-                with open(os.devnull, "w") as devnull:
-                    sys.stdout = devnull
-                    sys.stderr = devnull
-                    try:
-                        # Hedge fund calibration: 2.0 neutral weight (not 2.5)
-                        import torch.nn as nn
-                        cw = np.array([1.0, 2.0, 1.0])
-                        loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(cw, dtype=torch.float32).to("cuda" if torch.cuda.is_available() else "cpu"))
-                        model.fit(train=df_tr, validation=df_va, loss=loss_fn)
-                        preds = model.predict(df_va, ret_logits=False)
-                        fit_ok = True
-                    except (IndexError, RuntimeError):
-                        # pytorch_tabular internal metric crashes on degenerate
-                        # output shapes (1D tensor) with certain depth/tree combos.
-                        # Mark as pruned so Optuna skips this hyperparameter set.
-                        pass
-                    finally:
-                        sys.stdout = old_stdout
-                        sys.stderr = old_stderr
-
-                if not fit_ok:
-                    raise optuna.exceptions.TrialPruned()
-
-                prob_cols = [c for c in preds.columns if "probability" in c]
-                probs = preds[prob_cols].values
-                scores.append(log_loss(df_va["target"], probs, labels=[0, 1, 2]))
-
-            return np.mean(scores) if scores else float("inf")
-
-        logging.info(f"Starting Optuna search for Regime {r} ({n_trials} trials)...")
-        study = optuna.create_study(direction="minimize")
-        study.optimize(objective, n_trials=n_trials, catch=(Exception,))
-        
-        completed = [t for t in study.trials if t.state.name == "COMPLETE"]
-        if not completed:
-            logging.warning(f"⚠️ All HPO trials pruned/failed for Regime {r}. Using conservative defaults.")
-            best_params = {"num_layers": 1, "num_trees": 128, "depth": 3, "learning_rate": 1e-3, "batch_size": 256}
-        else:
-            best_params = study.best_params
-        logging.info(f"🏆 Best NODE params discovered for Regime {r}:\n{json.dumps(best_params, indent=4)}")
-
-        # Train Ensemble on all data for this regime
-        splits = get_purged_cv_splits(len(df_r), n_splits=n_splits, embargo=embargo_size)
-        
-        models[r] = []
-        for fold, (tr_idx, va_idx) in enumerate(splits):
+        for tr_idx, va_idx in splits:
             torch.cuda.empty_cache()
-            df_tr = df_r.iloc[tr_idx]
-            df_va = df_r.iloc[va_idx]
+            df_tr = df_hpo.iloc[tr_idx]
+            df_va = df_hpo.iloc[va_idx]
 
+            # Ensure all classes in train
             for c in [0, 1, 2]:
                 if c not in df_tr["target"].values:
                     row = df_tr.iloc[[0]].copy()
                     row["target"] = c
                     df_tr = pd.concat([df_tr, row], ignore_index=True)
-            
-            logging.info(f"Training Regime {r} Deep Fold {fold+1}/{n_splits}...")
-            
+
             data_config = DataConfig(target=["target"], continuous_cols=valid_feats, categorical_cols=[], normalize_continuous_features=True)
-            trainer_config = TrainerConfig(batch_size=best_params["batch_size"], max_epochs=50, early_stopping_patience=5, checkpoints="valid_loss", accelerator=device_type)
+            trainer_config = TrainerConfig(batch_size=params["batch_size"], max_epochs=20, early_stopping_patience=3, checkpoints=None, accelerator=device_type)
             optimizer_config = OptimizerConfig()
-            model_config = NodeConfig(task="classification", num_layers=best_params["num_layers"], num_trees=best_params["num_trees"], depth=best_params["depth"], learning_rate=best_params["learning_rate"])
+            model_config = NodeConfig(task="classification", num_layers=params["num_layers"], num_trees=params["num_trees"], depth=params["depth"], learning_rate=params["learning_rate"])
             
             model = TabularModel(data_config=data_config, model_config=model_config, optimizer_config=optimizer_config, trainer_config=trainer_config, verbose=False)
             
+            # Silence output
             old_stdout = sys.stdout
             old_stderr = sys.stderr
+            fit_ok = False
             with open(os.devnull, "w") as devnull:
                 sys.stdout = devnull
                 sys.stderr = devnull
                 try:
+                    # Dynamic balanced weighting — adapts to actual label frequency in each fold
+                    from sklearn.utils.class_weight import compute_class_weight as _cw
                     import torch.nn as nn
-                    cw = np.array([1.0, 2.5, 1.0])
-                    loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(cw, dtype=torch.float32).to("cuda" if torch.cuda.is_available() else "cpu"))
+                    _classes = np.array([0, 1, 2])
+                    _weights = _cw('balanced', classes=_classes, y=df_tr['target'].values)
+                    loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(_weights, dtype=torch.float32).to("cuda" if torch.cuda.is_available() else "cpu"))
                     model.fit(train=df_tr, validation=df_va, loss=loss_fn)
                     preds = model.predict(df_va, ret_logits=False)
+                    fit_ok = True
+                except (IndexError, RuntimeError):
+                    # pytorch_tabular internal metric crashes on degenerate
+                    # output shapes (1D tensor) with certain depth/tree combos.
+                    # Mark as pruned so Optuna skips this hyperparameter set.
+                    pass
                 finally:
                     sys.stdout = old_stdout
                     sys.stderr = old_stderr
-            prob_cols = sorted([c for c in preds.columns if "probability" in c]) # Ensure target_0, target_1, target_2 order
+
+            if not fit_ok:
+                raise optuna.exceptions.TrialPruned()
+
+            prob_cols = [c for c in preds.columns if "probability" in c]
             probs = preds[prob_cols].values
-            
-            out_probs_all.append(probs)
-            out_idx_all.append(df_r.iloc[va_idx].index)
-            out_targets_all.append(df_va["target"].values)
-            
-            models[r].append(model)
-            model.save_model(f"{model_dir}/node_regime_{r}_fold_{fold}")
+            scores.append(log_loss(df_va["target"], probs, labels=[0, 1, 2]))
+
+        return np.mean(scores) if scores else float("inf")
+
+    logging.info(f"Starting Optuna search ({n_trials} trials)...")
+    study = optuna.create_study(direction="minimize")
+    study.optimize(objective, n_trials=n_trials, catch=(Exception,))
+    
+    completed = [t for t in study.trials if t.state.name == "COMPLETE"]
+    if not completed:
+        logging.warning(f"⚠️ All HPO trials pruned/failed. Using conservative defaults.")
+        best_params = {"num_layers": 1, "num_trees": 128, "depth": 3, "learning_rate": 1e-3, "batch_size": 256}
+    else:
+        best_params = study.best_params
+    logging.info(f"🏆 Best NODE params discovered:\n{json.dumps(best_params, indent=4)}")
+
+    # Train Ensemble on all data
+    splits = get_purged_cv_splits(len(df), n_splits=n_splits, embargo=embargo_size)
+    
+    models = []
+    for fold, (tr_idx, va_idx) in enumerate(splits):
+        torch.cuda.empty_cache()
+        df_tr = df.iloc[tr_idx]
+        df_va = df.iloc[va_idx]
+
+        for c in [0, 1, 2]:
+            if c not in df_tr["target"].values:
+                row = df_tr.iloc[[0]].copy()
+                row["target"] = c
+                df_tr = pd.concat([df_tr, row], ignore_index=True)
+        
+        logging.info(f"Training Deep Fold {fold+1}/{n_splits}...")
+        
+        data_config = DataConfig(target=["target"], continuous_cols=valid_feats, categorical_cols=[], normalize_continuous_features=True)
+        trainer_config = TrainerConfig(batch_size=best_params["batch_size"], max_epochs=50, early_stopping_patience=5, checkpoints="valid_loss", accelerator=device_type)
+        optimizer_config = OptimizerConfig()
+        model_config = NodeConfig(task="classification", num_layers=best_params["num_layers"], num_trees=best_params["num_trees"], depth=best_params["depth"], learning_rate=best_params["learning_rate"])
+        
+        model = TabularModel(data_config=data_config, model_config=model_config, optimizer_config=optimizer_config, trainer_config=trainer_config, verbose=False)
+        
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        with open(os.devnull, "w") as devnull:
+            sys.stdout = devnull
+            sys.stderr = devnull
+            try:
+                # Dynamic balanced weighting — adapts to actual label frequency in each fold
+                from sklearn.utils.class_weight import compute_class_weight as _cw
+                import torch.nn as nn
+                _classes = np.array([0, 1, 2])
+                _weights = _cw('balanced', classes=_classes, y=df_tr['target'].values)
+                loss_fn = nn.CrossEntropyLoss(weight=torch.tensor(_weights, dtype=torch.float32).to("cuda" if torch.cuda.is_available() else "cpu"))
+                model.fit(train=df_tr, validation=df_va, loss=loss_fn)
+                preds = model.predict(df_va, ret_logits=False)
+            finally:
+                sys.stdout = old_stdout
+                sys.stderr = old_stderr
+        prob_cols = sorted([c for c in preds.columns if "probability" in c]) # Ensure target_0, target_1, target_2 order
+        probs = preds[prob_cols].values
+        
+        out_probs_all.append(probs)
+        out_idx_all.append(df.iloc[va_idx].index)
+        out_targets_all.append(df_va["target"].values)
+        
+        models.append(model)
+        model.save_model(f"{model_dir}/node_fold_{fold}")
 
     if out_probs_all:
         probs = np.vstack(out_probs_all)
         idx = np.concatenate(out_idx_all)
         targets = np.concatenate(out_targets_all)
         
-        coverage = len(idx) / len(df)
-        logging.info(f"OOF Coverage: {coverage:.1%} of total data")
-        if coverage < 0.55:
-            logging.warning(f"⚠️ Low OOF coverage! King meta will have reduced training data.")
-
         logging.info(f"\n--- 💯 NODE Meta-Ensemble OOF Results ---")
         preds_class = np.argmax(probs, axis=1)
         logging.info(f"Test Accuracy: {accuracy_score(targets, preds_class):.4f}")
@@ -339,7 +306,7 @@ def train_node_max_potential(symbol="BTCUSDT", interval="15m", n_trials=10, n_sp
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs='+', default=["BTCUSDT"])
+    parser.add_argument("--symbols", nargs='+', default=["BNBUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=3)

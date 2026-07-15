@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "neuralode",
+    "use_dynamic": false,
+    "tp": 0.03,
+    "sl": 0.01,
+    "expected_return_pct": 2.418,
+    "sharpe": 43.0786
+}

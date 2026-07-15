@@ -218,8 +218,8 @@ def create_sequences(X, y, timestamps, seq_len):
     Xs, ys, ts = [], [], []
     for i in range(len(X) - seq_len):
         Xs.append(X[i:i + seq_len])
-        ys.append(y[i + seq_len])
-        ts.append(timestamps[i + seq_len])
+        ys.append(y[i + seq_len - 1])
+        ts.append(timestamps[i + seq_len - 1])
     return np.array(Xs, dtype=np.float32), np.array(ys), np.array(ts)
 
 
@@ -378,7 +378,10 @@ def tta_predict(model, val_loader, device, n_aug=5, noise_std=0.005, mask_prob=0
             pass_probs = np.concatenate(batch_probs)
             accumulated = pass_probs if accumulated is None else accumulated + pass_probs
 
-    return accumulated / len(fns)
+    avg_probs = accumulated / len(fns)
+    row_sums = np.sum(avg_probs, axis=1, keepdims=True)
+    row_sums[row_sums == 0] = 1.0 # Prevent div by zero
+    return avg_probs / row_sums
 
 
 def load_and_fuse_features(symbol, interval, df):
@@ -395,18 +398,46 @@ def load_and_fuse_features(symbol, interval, df):
 
     X_ssl = np.load(encoded_path)
     df = df.iloc[-len(X_ssl):].reset_index(drop=True)
-    df = df[df["target"].isin([0, 1, 2])].reset_index(drop=True)
-    X_ssl = X_ssl[-len(df):]
+    valid_mask = df["target"].isin([0, 1, 2]).values
+    df = df[valid_mask].reset_index(drop=True)
+    X_ssl = X_ssl[valid_mask]
 
     # ── Normalize SSL (CRITICAL — raw SSL has mean≈0.43, std≈3.4) ─────────
     ssl_scaler = StandardScaler()
     X_ssl_norm = ssl_scaler.fit_transform(X_ssl).astype(np.float32)
 
     # ── Fuse with raw directional features ────────────────────────────────
-    available = [c for c in RAW_FEATURE_COLS if c in df.columns]
+    df_feat = df.copy()
+    non_stationary_cols = [
+        "bb_upper", "bb_lower", "bb_mid",
+        "ema_12", "ema_26", "ema_50", "ema_200",
+        "bb_upper_1h", "bb_lower_1h",
+        "ema_50_1h", "ema_200_1h",
+        "bb_upper_4h", "bb_lower_4h", "close_4h",
+        "ema_50_4h", "ema_200_4h", "ema_26_4h",
+        "close_1d", "high_1d", "low_1d",
+        "bb_upper_1d", "bb_lower_1d",
+        "ema_50_1d", "ema_200_1d",
+        "ichi_a", "ichi_b", "ichi_base", "ichi_conv",
+        "ichi_a_4h", "ichi_b_4h", "ichi_base_4h", "ichi_conv_4h",
+        "ichi_a_1d",
+        "kc_upper", "kc_lower",
+        "macd", "macd_signal", "macd_hist",
+        "macd_1h", "macd_signal_1h", "macd_hist_1h",
+        "macd_4h", "macd_signal_4h", "macd_hist_4h",
+        "atr_14"
+    ]
+    if "close" in df_feat.columns:
+        close_vals = df_feat["close"].values
+        close_vals = np.where((close_vals == 0) | np.isnan(close_vals), 1.0, close_vals)
+        for col in non_stationary_cols:
+            if col in df_feat.columns:
+                df_feat[col] = df_feat[col] / close_vals
+
+    available = [c for c in RAW_FEATURE_COLS if c in df_feat.columns]
     if available:
         X_raw = (
-            df[available]
+            df_feat[available]
             .replace([np.inf, -np.inf], np.nan)
             .ffill()
             .fillna(0)

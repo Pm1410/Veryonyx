@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "tft",
+    "use_dynamic": true,
+    "tp": 1.5,
+    "sl": 5.0,
+    "expected_return_pct": -53.758,
+    "sharpe": -40.9435
+}

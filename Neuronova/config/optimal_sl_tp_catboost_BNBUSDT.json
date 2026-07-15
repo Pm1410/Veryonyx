@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "catboost",
+    "use_dynamic": false,
+    "tp": 0.03,
+    "sl": 0.04,
+    "expected_return_pct": 0.143,
+    "sharpe": 14.6102
+}

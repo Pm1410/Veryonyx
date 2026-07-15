@@ -85,10 +85,6 @@ def load_data(symbol="BTCUSDT", interval="15m"):
     df.set_index("timestamp", inplace=True)
     
     df = df.sort_index()
-    # 18-Month Recency Cutoff
-    cutoff_date = df.index.max() - pd.DateOffset(months=18)
-    df = df[df.index > cutoff_date]
-    logging.info(f"Applied 18-month recency cutoff. Rows remaining: {len(df)}")
 
     
     df = add_regime(df)

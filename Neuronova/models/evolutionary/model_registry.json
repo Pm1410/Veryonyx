@@ -1,0 +1,226 @@
+{
+  "dreamer_000001": {
+    "id": "dreamer_000001",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000001",
+    "status": "graveyard",
+    "score": -123.54479408581392,
+    "created": "2026-06-11T22:47:35.830378",
+    "type": "dreamer"
+  },
+  "dreamer_000002": {
+    "id": "dreamer_000002",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000002",
+    "status": "graveyard",
+    "score": -71.78307625316666,
+    "created": "2026-06-11T22:47:35.863096",
+    "type": "dreamer"
+  },
+  "dreamer_000003": {
+    "id": "dreamer_000003",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000003",
+    "status": "graveyard",
+    "score": -57.64227394229965,
+    "created": "2026-06-11T22:47:35.899382",
+    "type": "dreamer"
+  },
+  "dreamer_000004": {
+    "id": "dreamer_000004",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000004",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:47:35.936079",
+    "type": "dreamer"
+  },
+  "dreamer_000005": {
+    "id": "dreamer_000005",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000005",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:47:35.969049",
+    "type": "dreamer"
+  },
+  "dreamer_000006": {
+    "id": "dreamer_000006",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000006",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:47:36.001348",
+    "type": "dreamer"
+  },
+  "dreamer_000007": {
+    "id": "dreamer_000007",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000007",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:48:14.521265",
+    "type": "dreamer"
+  },
+  "dreamer_000008": {
+    "id": "dreamer_000008",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000008",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:48:14.567880",
+    "type": "dreamer"
+  },
+  "dreamer_000009": {
+    "id": "dreamer_000009",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000009",
+    "status": "graveyard",
+    "score": 0.0,
+    "created": "2026-06-11T22:48:14.614296",
+    "type": "dreamer"
+  },
+  "dreamer_000010": {
+    "id": "dreamer_000010",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000010",
+    "status": "graveyard",
+    "score": -80.6120236768038,
+    "created": "2026-06-11T23:08:30.235474",
+    "type": "dreamer"
+  },
+  "dreamer_000011": {
+    "id": "dreamer_000011",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000011",
+    "status": "graveyard",
+    "score": -51.70428754523164,
+    "created": "2026-06-11T23:08:30.288308",
+    "type": "dreamer"
+  },
+  "dreamer_000012": {
+    "id": "dreamer_000012",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000012",
+    "status": "graveyard",
+    "score": -107.27920907293446,
+    "created": "2026-06-11T23:08:30.340087",
+    "type": "dreamer"
+  },
+  "dreamer_000013": {
+    "id": "dreamer_000013",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000013",
+    "status": "graveyard",
+    "score": -64.57500787987374,
+    "created": "2026-06-12T06:03:29.348972",
+    "type": "dreamer"
+  },
+  "dreamer_000014": {
+    "id": "dreamer_000014",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000014",
+    "status": "graveyard",
+    "score": -487.5702668024751,
+    "created": "2026-06-12T06:03:29.410605",
+    "type": "dreamer"
+  },
+  "dreamer_000015": {
+    "id": "dreamer_000015",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000015",
+    "status": "graveyard",
+    "score": -59.816392320848536,
+    "created": "2026-06-12T06:03:29.471423",
+    "type": "dreamer"
+  },
+  "dreamer_000016": {
+    "id": "dreamer_000016",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000016",
+    "status": "graveyard",
+    "score": -514.3574168464693,
+    "created": "2026-06-12T12:39:48.510373",
+    "type": "dreamer"
+  },
+  "dreamer_000017": {
+    "id": "dreamer_000017",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000017",
+    "status": "graveyard",
+    "score": -115.42325680988142,
+    "created": "2026-06-12T12:39:48.588841",
+    "type": "dreamer"
+  },
+  "dreamer_000018": {
+    "id": "dreamer_000018",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000018",
+    "status": "graveyard",
+    "score": -578.3518975612242,
+    "created": "2026-06-12T12:39:48.659555",
+    "type": "dreamer"
+  },
+  "dreamer_000019": {
+    "id": "dreamer_000019",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000019",
+    "status": "graveyard",
+    "score": -500.71237514485256,
+    "created": "2026-07-11T10:04:50.877875",
+    "type": "dreamer"
+  },
+  "dreamer_000020": {
+    "id": "dreamer_000020",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000020",
+    "status": "graveyard",
+    "score": -517.8230020875635,
+    "created": "2026-07-11T10:04:50.955713",
+    "type": "dreamer"
+  },
+  "dreamer_000021": {
+    "id": "dreamer_000021",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000021",
+    "status": "graveyard",
+    "score": -506.04699075673125,
+    "created": "2026-07-11T10:19:57.175311",
+    "type": "dreamer"
+  },
+  "dreamer_000022": {
+    "id": "dreamer_000022",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000022",
+    "status": "graveyard",
+    "score": -547.4331698286987,
+    "created": "2026-07-11T10:19:57.257299",
+    "type": "dreamer"
+  },
+  "dreamer_000023": {
+    "id": "dreamer_000023",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000023",
+    "status": "graveyard",
+    "score": -485.4150076015503,
+    "created": "2026-07-11T10:34:58.918918",
+    "type": "dreamer"
+  },
+  "dreamer_000024": {
+    "id": "dreamer_000024",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000024",
+    "status": "graveyard",
+    "score": -486.93688133126125,
+    "created": "2026-07-11T10:34:59.007667",
+    "type": "dreamer"
+  },
+  "dreamer_000025": {
+    "id": "dreamer_000025",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000025",
+    "status": "graveyard",
+    "score": -514.4972438742116,
+    "created": "2026-07-11T10:49:57.493859",
+    "type": "dreamer"
+  },
+  "dreamer_000026": {
+    "id": "dreamer_000026",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000026",
+    "status": "graveyard",
+    "score": -543.8759947551298,
+    "created": "2026-07-11T10:49:57.585159",
+    "type": "dreamer"
+  },
+  "dreamer_000027": {
+    "id": "dreamer_000027",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000027",
+    "status": "graveyard",
+    "score": -448.65862723079044,
+    "created": "2026-07-11T11:04:57.038688",
+    "type": "dreamer"
+  },
+  "dreamer_000028": {
+    "id": "dreamer_000028",
+    "path": "/home/prateek/Code/personal/Veryonyx/Neuronova/models_trained/dreamer_000028",
+    "status": "active",
+    "score": -438.4509556083649,
+    "created": "2026-07-11T11:04:57.136767",
+    "type": "dreamer"
+  }
+}

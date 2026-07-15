@@ -1,0 +1,9 @@
+{
+    "symbol": "AVAXUSDT",
+    "model": "king_meta",
+    "use_dynamic": true,
+    "tp": 3.5,
+    "sl": 6.0,
+    "expected_return_pct": -28.748,
+    "sharpe": -15.4883
+}

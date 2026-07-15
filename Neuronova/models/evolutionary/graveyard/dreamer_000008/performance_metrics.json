@@ -1,0 +1,5 @@
+{
+  "agent_id": "dreamer_000008",
+  "status": "failed",
+  "error": "'NoneType' object has no attribute 'get'"
+}

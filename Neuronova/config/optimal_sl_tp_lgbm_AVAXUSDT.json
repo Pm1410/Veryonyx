@@ -1,0 +1,9 @@
+{
+    "symbol": "AVAXUSDT",
+    "model": "lgbm",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 6.0,
+    "expected_return_pct": -39.049,
+    "sharpe": -6.8891
+}

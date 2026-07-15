@@ -115,8 +115,8 @@ def create_sequences(X, y, timestamps, seq_len):
     Xs, ys, ts = [], [], []
     for i in range(len(X) - seq_len):
         Xs.append(X[i:i + seq_len])
-        ys.append(y[i + seq_len])
-        ts.append(timestamps[i + seq_len])
+        ys.append(y[i + seq_len - 1])
+        ts.append(timestamps[i + seq_len - 1])
     return np.array(Xs), np.array(ys), np.array(ts)
 
 
@@ -387,6 +387,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
                  criterion, scaler, epochs=30, patience=8):
     best_acc = 0.0
     best_loss = float('inf')
+    best_f1 = 0.0
     best_model_state = None
     wait = 0
 
@@ -430,12 +431,14 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
         val_preds = np.concatenate(val_preds)
         val_targets = np.concatenate(val_targets)
         acc = accuracy_score(val_targets, val_preds)
+        f1 = f1_score(val_targets, val_preds, average="macro")
         
-        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val Acc: {acc:.4f} | Wait: {wait}/{patience}")
+        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val F1: {f1:.4f} | Wait: {wait}/{patience}")
 
-        if val_loss < best_loss:
+        if f1 > best_f1 or (f1 == best_f1 and val_loss < best_loss):
             best_loss = val_loss
             best_acc = acc
+            best_f1 = f1
             best_model_state = {k: v.clone() for k, v in model.state_dict().items()}
             wait = 0
         else:
@@ -444,7 +447,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
                 logging.info(f"Early stopping triggered at epoch {epoch+1}")
                 break
 
-    return best_model_state, best_acc, best_loss
+    return best_model_state, best_acc, best_f1
 
 
 # ============================================================
@@ -530,22 +533,22 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=60, n_trials=15
                 # Add warmup scheduler on top
                 warmup_sched = get_warmup_cosine_scheduler(opt, len(tl), len(tl) * 12)
 
-                _, best_acc, _ = run_training(
+                _, _, best_f1 = run_training(
                     model, tl, vl, opt, sched, crit, sc,
                     epochs=12, patience=4
                 )
-                cv_scores.append(best_acc)
+                cv_scores.append(best_f1)
                 fold_time = time.time() - fold_start
-                print(f"  ├─ Search Fold {fold_idx + 1}/{len(splits)} | Acc: {best_acc:.4f} | ⏱️ {fold_time:.1f}s")
+                print(f"  ├─ Search Fold {fold_idx + 1}/{len(splits)} | F1: {best_f1:.4f} | ⏱️ {fold_time:.1f}s")
                 
                 del model, tl, vl, opt, sched, crit, sc
                 torch.cuda.empty_cache()
                 import gc; gc.collect()
 
-            mean_acc = np.mean(cv_scores)
+            mean_f1 = np.mean(cv_scores)
             trial_time = time.time() - t0
-            print(f"  └─ Trial {trial_num} done | Mean Acc: {mean_acc:.4f} | ⏱️ {trial_time:.1f}s")
-            return mean_acc
+            print(f"  └─ Trial {trial_num} done | Mean F1: {mean_f1:.4f} | ⏱️ {trial_time:.1f}s")
+            return mean_f1
         except Exception as e:
             if isinstance(e, torch.cuda.OutOfMemoryError) or "out of memory" in str(e).lower():
                 logging.warning(f"OOM with batch_size {params['batch_size']}, pruning trial.")
@@ -598,7 +601,7 @@ def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=60, n_trials=15
         logging.info(f"Training TFT Fold {fold + 1}/{n_splits}...")
         best_state, best_acc, best_loss = run_training(
             model, tl, vl, opt, sched, crit, sc,
-            epochs=60, patience=10  # was 20/4 — too short to converge
+            epochs=60, patience=10  # middle ground
         )
 
         model.load_state_dict(best_state)

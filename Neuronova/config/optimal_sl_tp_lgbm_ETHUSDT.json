@@ -1,0 +1,9 @@
+{
+    "symbol": "ETHUSDT",
+    "model": "lgbm",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 6.0,
+    "expected_return_pct": -76.471,
+    "sharpe": -15.2933
+}

@@ -15,7 +15,7 @@ data:
 encoder:
   batch_size: 1024
   epochs: 40
-  input_dim: 250
+  input_dim: 252
   lr: 0.0003
   model_dim: 64
   nhead: 4
@@ -34,7 +34,7 @@ encoder:
 env:
   action_space: 5
   observation_dim: 96
-  raw_input_dim: 250
+  raw_input_dim: 252
   use_ssl_encoder: true
 hardware:
   gpu_memory_gb: 8

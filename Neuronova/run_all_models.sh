@@ -41,7 +41,7 @@ if [ ${#SKIP_TASKS[@]} -gt 0 ]; then
 fi
 echo "=========================================="
 
-SYMBOLS=("BTCUSDT" "ETHUSDT" "SOLUSDT" "AVAXUSDT" "DOGEUSDT" "BNBUSDT")
+SYMBOLS=("BNBUSDT")
 INTERVAL="15m"
 
 # --- Task Runner Function ---
@@ -96,8 +96,7 @@ run_task() {
 # PIPELINE TASKS
 # ==========================================
 
-run_task "dreamer_global" "1. Unified Dreamer PPO (Global)" \
-    python3 models/dreamer/train_dreamer_agent.py
+
 
 for sym in "${SYMBOLS[@]}"; do
     run_task "ssl_encoder_${sym}" "2. SSL Encoder for $sym" \
@@ -108,10 +107,7 @@ for sym in "${SYMBOLS[@]}"; do
             --output "models/trained/Assets/$sym/$INTERVAL/Representation Learning/ssl_encoder/${sym}_${INTERVAL}_encoder.pth"
 done
 
-for sym in "${SYMBOLS[@]}"; do
-    run_task "regime_hmm_${sym}" "3. Market Intelligence (HMM Regime) for $sym" \
-        python3 models/market_intelligence/train_regime_hmm.py --symbols $sym --interval $INTERVAL
-done
+
 
 # --- Classical Base Learners ---
 for sym in "${SYMBOLS[@]}"; do
@@ -160,11 +156,7 @@ for sym in "${SYMBOLS[@]}"; do
         python3 models/predictive_models/train_tcn.py --symbols $sym --interval $INTERVAL
 done
 
-# --- Evolutionary Agents ---
-for sym in "${SYMBOLS[@]}"; do
-    run_task "darwin_${sym}" "6. Darwin Evolutionary Agents for $sym" \
-        python3 models/evolutionary/train_darwin.py --symbol $sym --interval $INTERVAL
-done
+
 
 # --- Meta Aggregator ---
 for sym in "${SYMBOLS[@]}"; do

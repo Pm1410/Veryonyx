@@ -1,0 +1,34 @@
+{
+    "symbol": "ETHUSDT",
+    "interval": "15m",
+    "optimized_at": "2026-06-06T05:19:01.383789Z",
+    "backtest_window_candles": 19958,
+    "performance": {
+        "n_trades": 36,
+        "win_rate": 0.9722,
+        "profit_factor": 74.4071,
+        "total_return": 0.0681,
+        "max_drawdown": -0.0018,
+        "sharpe": 44.8294,
+        "avg_winner": 0.019245,
+        "avg_loser": -0.009052
+    },
+    "atr_multipliers": {
+        "bearish": {
+            "sl": 1.5,
+            "tp": 4.0
+        },
+        "neutral": {
+            "sl": 1.5,
+            "tp": 4.0
+        },
+        "bullish": {
+            "sl": 1.5,
+            "tp": 4.0
+        }
+    },
+    "trailing": {
+        "activation_fraction": 0.6,
+        "floor_fraction": 0.4
+    }
+}

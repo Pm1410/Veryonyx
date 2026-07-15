@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "king_meta",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 6.0,
+    "expected_return_pct": -30.636,
+    "sharpe": -11.6792
+}

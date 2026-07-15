@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "xgb_experiment_d1",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 5.0,
+    "expected_return_pct": -3.869,
+    "sharpe": -3.9399
+}

@@ -1,0 +1,9 @@
+{
+    "symbol": "DOGEUSDT",
+    "model": "lgbm",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 6.0,
+    "expected_return_pct": -72.065,
+    "sharpe": -15.833
+}

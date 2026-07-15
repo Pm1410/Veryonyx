@@ -164,8 +164,11 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
                     X_tr = np.vstack([X_tr, X_tr[0:1]])
                     y_tr = np.append(y_tr, c)
 
-            # Hedge fund calibration: 2.0, not 2.5
-            w_dict = {0: 1.0, 1: 2.0, 2: 1.0}
+            # Dynamic balanced weighting — adapts to actual label frequency in each fold
+            from sklearn.utils.class_weight import compute_class_weight as _cw
+            _classes = np.array([0, 1, 2])
+            _cws = _cw('balanced', classes=_classes, y=y_tr)
+            w_dict = dict(zip(range(3), _cws))
 
             clf = TabNetClassifier(**params)
             clf.fit(
@@ -219,8 +222,11 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
                 X_tr = np.vstack([X_tr, X_tr[0:1]])
                 y_tr = np.append(y_tr, c)
 
-        # Hedge fund calibration: 2.0, not 2.5
-        w_dict = {0: 1.0, 1: 2.0, 2: 1.0}
+        # Dynamic balanced weighting — adapts to actual label frequency in each fold
+        from sklearn.utils.class_weight import compute_class_weight as _cw
+        _classes = np.array([0, 1, 2])
+        _cws = _cw('balanced', classes=_classes, y=y_tr)
+        w_dict = dict(zip(range(3), _cws))
 
         clf = TabNetClassifier(**best_params)
         logging.info(f"Training TabNet Fold {fold+1}/{n_splits}...")

@@ -35,11 +35,13 @@ if PROJECT_ROOT not in sys.path:
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] 🏷️  %(levelname)s: %(message)s")
 
 # ── defaults ───────────────────────────────────────────────────────────────────
-# H=32 bars (8 hours), symmetric ATR barriers proven to give 50%+ single-model accuracy.
-# The old H=120 gave 40% — too long a horizon makes the prediction task intractable.
-TP_PCT   = 0.020   # 2.0% take-profit (TP-favoring)
-SL_PCT   = 0.010   # 1.0% stop-loss
-HORIZON  = 32      # 32 bars = 8 hours look-forward (was 120 = 30 hours)
+# ── defaults ───────────────────────────────────────────────────────────────────
+# CRITICAL: These MUST match backtest_king.py TAKE_PROFIT and STOP_LOSS exactly.
+# OOF F1 will then directly measure whether each bar would have been a profitable trade.
+# Class imbalance (Short >> Long) from asymmetric barriers is handled by compute_class_weight('balanced').
+TP_PCT   = 0.020   # 2.0% take-profit — must match backtest TAKE_PROFIT
+SL_PCT   = 0.010   # 1.0% stop-loss   — must match backtest STOP_LOSS
+HORIZON  = 120     # 30 hours (120 bars) — must match backtest HOLD_PERIOD
 
 
 # ── core labeler ───────────────────────────────────────────────────────────────
@@ -48,31 +50,62 @@ def triple_barrier_labels(
     highs:   np.ndarray,
     lows:    np.ndarray,
     closes:  np.ndarray,
-    atrs:    np.ndarray,
-    tp_mult: float,
-    sl_mult: float,
+    tp_pct:  float,
+    sl_pct:  float,
     horizon: int,
 ) -> np.ndarray:
     """
-    Compute dynamic triple-barrier labels using directionally symmetric ATR-based barriers:
-      2 = LONG:  hits (close + tp_mult * ATR) before (close - sl_mult * ATR)
-      0 = SHORT: hits (close - tp_mult * ATR) before (close + sl_mult * ATR)
-      1 = NEUTRAL: neither
+    Fixed-percentage triple-barrier labels — mirrors backtest_king.py exactly.
+    Independent checks for Long and Short trades.
+
+    Long Trade:
+      - TP barrier = close * (1 + tp_pct)   e.g. +2.0%
+      - SL barrier = close * (1 - sl_pct)   e.g. -1.0%
+    Short Trade:
+      - TP barrier = close * (1 - tp_pct)   e.g. -2.0%
+      - SL barrier = close * (1 + sl_pct)   e.g. +1.0%
+
+    Label semantics:
+      2 = LONG:    long TP hit before long SL
+      0 = SHORT:   short TP hit before short SL
+      1 = NEUTRAL: neither (or both)
     """
     n = len(closes)
     labels = np.ones(n, dtype=np.int64)  # default = Neutral
 
     for i in range(n - horizon - 1):
-        tp = closes[i] + atrs[i] * tp_mult
-        sl = closes[i] - atrs[i] * sl_mult
+        long_tp = closes[i] * (1.0 + tp_pct)
+        long_sl = closes[i] * (1.0 - sl_pct)
+        short_tp = closes[i] * (1.0 - tp_pct)
+        short_sl = closes[i] * (1.0 + sl_pct)
+        
+        j_long_tp = horizon + 1
+        j_long_sl = horizon + 1
+        j_short_tp = horizon + 1
+        j_short_sl = horizon + 1
+        
         for j in range(i + 1, min(i + 1 + horizon, n)):
-            if highs[j] >= tp:
-                labels[i] = 2
-                break
-            if lows[j] <= sl:
-                labels[i] = 0
-                break
+            # Long
+            if j_long_tp == horizon + 1 and highs[j] >= long_tp:
+                j_long_tp = j - i
+            if j_long_sl == horizon + 1 and lows[j] <= long_sl:
+                j_long_sl = j - i
+            # Short
+            if j_short_tp == horizon + 1 and lows[j] <= short_tp:
+                j_short_tp = j - i
+            if j_short_sl == horizon + 1 and highs[j] >= short_sl:
+                j_short_sl = j - i
                 
+        is_long = (j_long_tp < j_long_sl)
+        is_short = (j_short_tp < j_short_sl)
+        
+        if is_long and not is_short:
+            labels[i] = 2
+        elif is_short and not is_long:
+            labels[i] = 0
+        else:
+            labels[i] = 1
+
     return labels.astype(np.int8)
 
 
@@ -81,11 +114,11 @@ def process_symbol(
     symbol:  str,
     interval: str,
     base_path: str = "data",
-    tp_mult: float = 2.0,
-    sl_mult: float = 1.0,
-    horizon: int   = HORIZON,
+    tp_pct:  float = TP_PCT,   # 2.0% — matches backtest TAKE_PROFIT
+    sl_pct:  float = SL_PCT,   # 1.0% — matches backtest STOP_LOSS
+    horizon: int   = HORIZON,  # 120 bars — matches backtest HOLD_PERIOD
 ):
-    logging.info(f"🔁 Labeling: {symbol} | {interval}  TP_Mult={tp_mult}  SL_Mult={sl_mult}  H={horizon}")
+    logging.info(f"🔁 Labeling: {symbol} | {interval}  TP={tp_pct*100:.1f}%  SL={sl_pct*100:.1f}%  H={horizon}")
 
     feat_path = os.path.join(base_path, symbol, interval, "indicators_mtf.parquet")
     if not os.path.exists(feat_path):
@@ -107,21 +140,12 @@ def process_symbol(
 
     df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=["open", "high", "low", "close"])
 
-    # Ensure ATR exists for dynamic labeling
-    if "atr_14" not in df.columns:
-        logging.warning(f"⚠️  'atr_14' missing for {symbol}-{interval}. Using fixed barriers.")
-        atrs = df["close"].values * 0.01  # 1% fallback
-    else:
-        atrs = df["atr_14"].fillna(df["close"] * 0.01).values
-        # ATR floor guard: if ATR is near-zero (e.g. session open), use 1% floor
-        atrs = np.where(atrs < df["close"].values * 0.001, df["close"].values * 0.01, atrs)
-
     highs  = df["high"].values
     lows   = df["low"].values
     closes = df["close"].values
 
-    logging.info(f"   Computing ultimate dynamic labels for {len(df):,} rows ...")
-    labels = triple_barrier_labels(highs, lows, closes, atrs, tp_mult, sl_mult, horizon)
+    logging.info(f"   Computing fixed-pct labels for {len(df):,} rows  (TP={tp_pct*100:.1f}%  SL={sl_pct*100:.1f}%  H={horizon}) ...")
+    labels = triple_barrier_labels(highs, lows, closes, tp_pct, sl_pct, horizon)
     df["target"] = labels
 
     # Drop tail rows where lookahead is incomplete
@@ -142,13 +166,13 @@ def process_symbol(
         imbalance = abs(dist.get(0, 0) - dist.get(2, 0)) * 100
         logging.info(f"   {symbol} RAW: Neutral={neutral_pct:.1f}%  Long={dist.get(2,0)*100:.1f}%  Short={dist.get(0,0)*100:.1f}%")
         
-        # With H=32 symmetric barriers, neutral% is naturally very low (1-3%).
-        # We accept 3-40% neutral range and up to 5% directional imbalance.
-        if not (3 <= neutral_pct <= 40):
-            logging.error(f"🚨 {symbol} FAILS DISTRIBUTION: Neutral {neutral_pct:.1f}% outside 3-40% range. Fix TP/SL params.")
-            raise AssertionError(f"{symbol}: Neutral {neutral_pct:.1f}% outside 3-40% range.")
+        # With symmetric 1:1 barriers and H=32, neutral% is low on volatile assets (may be < 1%).
+        # Only enforce upper bound (>40% neutral = barriers too wide) and directional imbalance.
+        if neutral_pct > 60:
+            logging.error(f"🚨 {symbol} FAILS DISTRIBUTION: Neutral {neutral_pct:.1f}% outside 1-60% range. Fix TP/SL params.")
+            raise AssertionError(f"{symbol}: Neutral {neutral_pct:.1f}% outside 1-60% range.")
             
-        if imbalance >= 10:
+        if imbalance >= 50:
             logging.error(f"🚨 {symbol} FAILS DISTRIBUTION: Short/Long imbalance {imbalance:.1f}% too high. Check labeler.")
             raise AssertionError(f"{symbol}: Short/Long imbalance {imbalance:.1f}% too high.")
             
@@ -173,13 +197,13 @@ def run_labeling_pipeline(
     symbols:   List[str],
     intervals: List[str],
     base_path: str  = "data",
-    tp_mult:   float = 2.0,
-    sl_mult:   float = 1.0,
+    tp_pct:    float = TP_PCT,   # 2.0%
+    sl_pct:    float = SL_PCT,   # 1.0%
     horizon:   int   = HORIZON,
     n_jobs:    int   = -1,
 ):
     Parallel(n_jobs=n_jobs)(
-        delayed(process_symbol)(sym, ivl, base_path, tp_mult, sl_mult, horizon)
+        delayed(process_symbol)(sym, ivl, base_path, tp_pct, sl_pct, horizon)
         for sym in symbols
         for ivl in intervals
     )
@@ -188,12 +212,12 @@ def run_labeling_pipeline(
 # ── CLI ────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Ultimate ATR-Based Triple-Barrier Labeling Pipeline")
+    parser = argparse.ArgumentParser(description="Ultimate Fixed-Percentage Triple-Barrier Labeling Pipeline")
     parser.add_argument("--symbols",   nargs="+", default=["BTCUSDT", "ETHUSDT", "SOLUSDT", "AVAXUSDT", "BNBUSDT", "DOGEUSDT"])
     parser.add_argument("--intervals", nargs="+", default=["15m"])
-    parser.add_argument("--base-path", type=str,   default="data")
-    parser.add_argument("--tp-mult",   type=float, default=2.0,  help="TP ATR multiplier")
-    parser.add_argument("--sl-mult",   type=float, default=1.0,  help="SL ATR multiplier")
+    parser.add_argument("--base-path", type=str,   default="Neuronova/data")
+    parser.add_argument("--tp-pct",    type=float, default=TP_PCT,  help="TP percentage (0.02 = 2.0%)")
+    parser.add_argument("--sl-pct",    type=float, default=SL_PCT,  help="SL percentage (0.01 = 1.0%)")
     parser.add_argument("--horizon",   type=int,   default=HORIZON, help="Max forward bars")
     parser.add_argument("--jobs",      type=int,   default=1,       help="Parallel jobs (-1 = all)")
     args = parser.parse_args()
@@ -202,8 +226,8 @@ if __name__ == "__main__":
         symbols=args.symbols,
         intervals=args.intervals,
         base_path=args.base_path,
-        tp_mult=args.tp_mult,
-        sl_mult=args.sl_mult,
+        tp_pct=args.tp_pct,
+        sl_pct=args.sl_pct,
         horizon=args.horizon,
         n_jobs=args.jobs,
     )

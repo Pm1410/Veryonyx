@@ -11,7 +11,7 @@ import logging
 import json
 from datetime import datetime
 from copy import deepcopy
-from sklearn.metrics import classification_report, accuracy_score, log_loss
+from sklearn.metrics import classification_report, accuracy_score, log_loss, f1_score
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import Dataset, DataLoader
 from torchdiffeq import odeint_adjoint as odeint
@@ -146,6 +146,7 @@ class AugmentedODETransformer(nn.Module):
 # === Core Optimizer logic ===
 def run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs, patience):
     best_loss = float('inf')
+    best_f1 = 0.0
     best_state = None
     wait = 0
 
@@ -174,18 +175,24 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
         # Eval Tracking
         model.eval()
         val_loss = 0.0
+        preds_all, targets_all = [], []
         with torch.no_grad():
             for xb, yb in val_loader:
                 xb, yb = xb.to(DEVICE), yb.to(DEVICE)
                 out = model(xb)
                 loss = criterion(out.float(), yb)
                 val_loss += loss.item() * xb.size(0)
+                preds_all.append(torch.argmax(out, dim=1).cpu().numpy())
+                targets_all.append(yb.cpu().numpy())
 
         val_loss /= len(val_loader.dataset)
-        logging.info(f"  Epoch {epoch+1}/{epochs} - Train Loss: {train_loss / len(train_loader.dataset):.4f} - Val Loss: {val_loss:.4f}")
+        f1 = f1_score(np.concatenate(targets_all), np.concatenate(preds_all), average="macro")
+        
+        logging.info(f"  Epoch {epoch+1}/{epochs} - Train Loss: {train_loss / len(train_loader.dataset):.4f} - Val Loss: {val_loss:.4f} - F1: {f1:.4f}")
 
-        if val_loss < best_loss:
+        if f1 > best_f1 or (f1 == best_f1 and val_loss < best_loss):
             best_loss = val_loss
+            best_f1 = f1
             best_state = deepcopy(model.state_dict())
             wait = 0
         else:
@@ -210,15 +217,17 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
 
     # ── SSL normalization + raw feature fusion ─────────────────────────────────
     X_fused, y_all, ts_series, _ = load_and_fuse_features(symbol, interval, df)
+    scaler = StandardScaler()
+    X_fused = scaler.fit_transform(X_fused).astype(np.float32)
     y_raw = y_all
-    timestamps = ts_series.values[seq_len:]
+    timestamps = ts_series.values[seq_len - 1 : len(X_fused) - 1]
     X_seq = np.stack([X_fused[i:i + seq_len] for i in range(len(X_fused) - seq_len)])
-    y_seq = y_raw[seq_len:]
+    y_seq = y_raw[seq_len - 1 : len(X_fused) - 1]
 
     # ── Focal Loss (replaces weighted CE) ────────────────────────────────────
     # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE),
     # Long/Short get gamma_neg=4 (hard-example focus). neutral_weight=2.0.
-    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=2.0)
+    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=1.0)
 
     # === OPTUNA ARCHITECTURE TUNING ===
     HPO_MAX_SAMPLES = 15000
@@ -235,14 +244,14 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
             "aug_dim": trial.suggest_categorical("aug_dim", [8, 16, 32]), # Continuous state expansion bounds
             "nhead": trial.suggest_categorical("nhead", [2, 4, 8]), 
             "nlayers": trial.suggest_int("nlayers", 1, 2),
-            "dropout": trial.suggest_float("dropout", 0.1, 0.4),
+            "dropout": trial.suggest_float("dropout", 0.2, 0.6),
             "step_size": trial.suggest_categorical("step_size", [0.2, 0.5]), # Explicit ODE RK4 Solver Step Sizes
-            "lr": trial.suggest_float("lr", 1e-4, 3e-3, log=True),
+            "lr": trial.suggest_float("lr", 5e-5, 3e-4, log=True),
             "batch_size": trial.suggest_categorical("batch_size", [512, 1024]) # Huge batches mitigate solver instancing
         }
 
         splits = get_purged_cv_splits(len(X_seq_hpo), n_splits=1, embargo=32)
-        cv_losses = []
+        cv_f1s = []
 
         for tr_idx, va_idx in splits:
             X_tr, y_tr = X_seq_hpo[tr_idx], y_seq_hpo[tr_idx]
@@ -252,21 +261,30 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
             val_loader = DataLoader(TimeSeriesDataset(X_va, y_va), batch_size=params["batch_size"]*2)
 
             model = AugmentedODETransformer(X_seq.shape[2], params, seq_len=seq_len).to(DEVICE)
-            optimizer = torch.optim.AdamW(model.parameters(), lr=params["lr"])
+            optimizer = torch.optim.AdamW(model.parameters(), lr=params["lr"], weight_decay=0.05)
             scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=1)
 
             best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs=8, patience=2)
             
             # Prune exploded ODE architectures
-            if val_loss == float('inf'):
+            if val_loss == float('inf') or best_state is None:
                 raise optuna.TrialPruned()
                 
-            cv_losses.append(val_loss)
+            model.load_state_dict(best_state)
+            model.eval()
+            preds_all, targets_all = [], []
+            with torch.no_grad():
+                for xb, yb in val_loader:
+                    preds_all.append(torch.argmax(model(xb.to(DEVICE)), dim=1).cpu().numpy())
+                    targets_all.append(yb.numpy())
+            
+            f1 = f1_score(np.concatenate(targets_all), np.concatenate(preds_all), average="macro")
+            cv_f1s.append(f1)
 
-        return np.mean(cv_losses)
+        return np.mean(cv_f1s)
 
     logging.info(f"Starting Continuous-ODE Hybrid Architecture Search ({n_trials} trials)...")
-    study = optuna.create_study(direction="minimize")
+    study = optuna.create_study(direction="maximize")
     study.optimize(objective, n_trials=n_trials)
     
     best_params = study.best_params
@@ -284,6 +302,9 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
     with open(f"{models_dir}/neuralode_params.json", "w") as f:
         json.dump(best_params, f, indent=4)
     
+    joblib.dump(scaler, f"{models_dir}/scaler.pkl")
+    logging.info(f"✅ Saved StandardScaler → {models_dir}/scaler.pkl")
+    
     oof_probs = np.zeros((len(X_seq), 3))
     valid_eval_indices = []
 
@@ -296,12 +317,12 @@ def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_tri
         val_loader = DataLoader(TimeSeriesDataset(X_va, y_va), batch_size=best_params["batch_size"]*2)
 
         model = AugmentedODETransformer(X_seq.shape[2], best_params, seq_len=seq_len).to(DEVICE)
-        lr_rate = min(best_params["lr"], 8e-4)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr_rate)
+        lr_rate = min(best_params["lr"], 3e-4)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr_rate, weight_decay=0.05)
         scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
 
         logging.info(f"Training Continuous Sequence Flow Fold {fold+1}/{n_splits}...")
-        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs=35, patience=7)
+        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, epochs=35, patience=3)
         
         if best_state is None:
             logging.error(f"❌ ODE Exploded on Fold {fold+1}, bypassing...")

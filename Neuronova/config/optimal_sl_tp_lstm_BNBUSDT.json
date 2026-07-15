@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "lstm",
+    "use_dynamic": false,
+    "tp": 0.03,
+    "sl": 0.015,
+    "expected_return_pct": 6936.2,
+    "sharpe": 42.7148
+}

@@ -60,8 +60,8 @@ def create_sequences(X, y, timestamps, seq_len):
     Xs, ys, ts = [], [], []
     for i in range(len(X) - seq_len):
         Xs.append(X[i:i+seq_len])
-        ys.append(y[i+seq_len])
-        ts.append(timestamps[i+seq_len])
+        ys.append(y[i+seq_len-1])
+        ts.append(timestamps[i+seq_len-1])
     return np.array(Xs), np.array(ys), np.array(ts)
 
 def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
@@ -189,6 +189,7 @@ def configure_trainer(model, params, X, y, train_idx, val_idx, class_weights_ten
 def run_training(model, train_loader, val_loader, optimizer, scheduler, criterion, scaler, epochs=30, patience=8):
     best_acc = 0.0
     best_loss = float('inf')
+    best_f1 = 0.0
     best_model_state = None
     wait = 0
 
@@ -231,12 +232,14 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
         val_preds = np.concatenate(val_preds)
         val_targets = np.concatenate(val_targets)
         acc = accuracy_score(val_targets, val_preds)
+        f1 = f1_score(val_targets, val_preds, average="macro")
         
-        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val Acc: {acc:.4f} | Wait: {wait}/{patience}")
+        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val F1: {f1:.4f} | Wait: {wait}/{patience}")
 
-        if val_loss < best_loss:
+        if f1 > best_f1 or (f1 == best_f1 and val_loss < best_loss):
             best_loss = val_loss
             best_acc = acc
+            best_f1 = f1
             best_model_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             wait = 0
         else:
@@ -245,7 +248,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
                 logging.info(f"Early stopping triggered at epoch {epoch+1}")
                 break
                 
-    return best_model_state, best_acc, best_loss
+    return best_model_state, best_acc, best_f1
 
 def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="ssl", n_trials=10, n_splits=3):
     logging.info(f"\n🚀 Forging Deep LSTM Organism (SSL+Raw fusion) for {symbol} {interval}")
@@ -306,8 +309,8 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="s
                     model, params, X_seq_hpo, y_seq_hpo, tr_idx, va_idx, class_weights_tensor=class_weights_t
                 )
                 
-                best_state, best_acc, _ = run_training(model, tl, vl, opt, sched, crit, scaler, epochs=10, patience=3)
-                cv_scores.append(best_acc)
+                best_state, _, best_f1 = run_training(model, tl, vl, opt, sched, crit, scaler, epochs=10, patience=3)
+                cv_scores.append(best_f1)
                 
                 del model, tl, vl, opt, sched, crit, scaler, best_state
                 torch.cuda.empty_cache()
@@ -451,7 +454,7 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="s
         sched = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(opt, T_0=15, T_mult=2, eta_min=1e-6)
 
         best_state, best_acc, _ = run_training(
-            model, tl, vl, opt, sched, crit, scaler, epochs=95, patience=15
+            model, tl, vl, opt, sched, crit, scaler, epochs=95, patience=10
         )
         
         model.load_state_dict(best_state)
@@ -506,7 +509,7 @@ def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="s
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--seq_len", type=int, default=96)
     parser.add_argument("--encoder", type=str, default="ssl")

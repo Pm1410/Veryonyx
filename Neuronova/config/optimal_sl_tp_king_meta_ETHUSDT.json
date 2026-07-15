@@ -1,0 +1,9 @@
+{
+    "symbol": "ETHUSDT",
+    "model": "king_meta",
+    "use_dynamic": true,
+    "tp": 4.0,
+    "sl": 6.0,
+    "expected_return_pct": -32.655,
+    "sharpe": -16.9532
+}

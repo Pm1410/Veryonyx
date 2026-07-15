@@ -43,7 +43,7 @@ def run_command(cmd, name):
 
 def main():
     parser = argparse.ArgumentParser(description="Deep Learning Pipeline Master Runner")
-    parser.add_argument("--symbols", nargs="+", default=["DOGEUSDT2"], help="Symbols to train")
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"], help="Symbols to train")
     parser.add_argument("--interval", type=str, default="15m", help="Timeframe interval")
     parser.add_argument("--skip-encoder", action="store_true", help="Skip SSL encoder training")
     parser.add_argument("--skip-tft", action="store_true", help="Skip TFT (slowest model)")

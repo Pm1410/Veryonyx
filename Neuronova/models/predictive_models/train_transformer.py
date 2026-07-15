@@ -10,7 +10,7 @@ import pandas as pd
 from datetime import datetime
 from torch import nn
 from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, log_loss
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, log_loss, f1_score
 from sklearn.utils.class_weight import compute_sample_weight
 
 # === Init ===
@@ -141,19 +141,21 @@ def create_sequences(X, y, timestamps, seq_len):
     Xs, ys, ts = [], [], []
     for i in range(len(X) - seq_len):
         Xs.append(X[i:i + seq_len])
-        ys.append(y[i + seq_len])
-        ts.append(timestamps[i + seq_len])
+        ys.append(y[i + seq_len - 1])
+        ts.append(timestamps[i + seq_len - 1])
     return np.array(Xs), np.array(ys), np.array(ts)
 
 # === Training Core ===
 def run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, criterion, epochs, patience):
     best_loss = float('inf')
+    best_f1 = 0.0
     best_state = None
     wait = 0
 
     for epoch in range(epochs):
         model.train()
         train_loss = 0.0
+        nan_detected = False
         
         for xb, yb in train_loader:
             xb, yb = xb.to(device), yb.to(device)
@@ -167,7 +169,15 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, 
             scaler.step(optimizer)
             scaler.update()
             
-            train_loss += loss.item() * xb.size(0)
+            loss_val = loss.item()
+            if np.isnan(loss_val) or np.isinf(loss_val):
+                logging.warning(f"⚠️ Train loss is NaN/inf at epoch {epoch+1}. Stopping early to prevent NaN propagation.")
+                nan_detected = True
+                break
+            train_loss += loss_val * xb.size(0)
+
+        if nan_detected:
+            break
 
         scheduler.step()
         train_loss /= len(train_loader.dataset)
@@ -178,6 +188,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, 
         # Eval Tracking
         model.eval()
         val_loss = 0.0
+        preds_all, targets_all = [], []
         with torch.no_grad():
             for xb, yb in val_loader:
                 xb, yb = xb.to(device), yb.to(device)
@@ -185,14 +196,23 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, 
                     out = model(xb)
                     loss = criterion(out.float(), yb)
                 val_loss += loss.item() * xb.size(0)
+                preds_all.append(torch.argmax(out, dim=1).cpu().numpy())
+                targets_all.append(yb.cpu().numpy())
 
         val_loss /= len(val_loader.dataset)
         
-        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Wait: {wait}/{patience}")
+        if np.isnan(val_loss) or np.isinf(val_loss):
+            logging.warning(f"⚠️ Validation loss is NaN/inf at epoch {epoch+1}. Stopping early.")
+            break
+            
+        f1 = f1_score(np.concatenate(targets_all), np.concatenate(preds_all), average="macro")
+        
+        logging.info(f"Epoch {epoch+1:02d}/{epochs} | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | F1: {f1:.4f} | Wait: {wait}/{patience}")
 
-        if val_loss < best_loss:
+        if f1 > best_f1 or (f1 == best_f1 and val_loss < best_loss):
             best_loss = val_loss
-            best_state = model.state_dict()
+            best_f1 = f1
+            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             wait = 0
         else:
             wait += 1
@@ -229,7 +249,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
     # ── Focal Loss ───────────────────────────────────────────────────────────
     # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE),
     # Long/Short get gamma_neg=4 (hard-example focus). neutral_weight=2.0.
-    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=2.0)
+    criterion = AsymmetricFocalLoss(gamma_pos=0, gamma_neg=4, neutral_weight=1.0)
 
     # === OPTUNA ARCHITECTURE TUNING ===
     HPO_MAX_SAMPLES = 25000
@@ -281,6 +301,9 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
             # FIXED: 20 epochs in HPO (was 10 — too short to distinguish architectures)
             best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, criterion, epochs=20, patience=5)
 
+            if best_state is None:
+                raise optuna.TrialPruned()
+
             # Return accuracy, not loss
             model.load_state_dict(best_state)
             model.eval()
@@ -289,8 +312,8 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
                 for xb, yb in val_loader:
                     preds.append(torch.argmax(model(xb.to(device)), 1).cpu().numpy())
                     targs.append(yb.numpy())
-            acc = accuracy_score(np.concatenate(targs), np.concatenate(preds))
-            cv_accs.append(acc)
+            f1 = f1_score(np.concatenate(targs), np.concatenate(preds), average="macro")
+            cv_accs.append(f1)
             
             del model, train_loader, val_loader, optimizer, scheduler, scaler
             torch.cuda.empty_cache()
@@ -333,8 +356,12 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
         scaler = torch.amp.GradScaler('cuda')
 
         logging.info(f"Training Transformer Sequence Fold {fold+1}/{n_splits}...")
-        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, criterion, epochs=95, patience=15)
+        best_state, val_loss = run_training(model, train_loader, val_loader, optimizer, scheduler, scaler, criterion, epochs=95, patience=10)
         
+        if best_state is None:
+            logging.error(f"❌ Transformer exploded/failed on Fold {fold+1}, bypassing...")
+            continue
+
         model.load_state_dict(best_state)
         torch.save(best_state, f"{models_dir}/transformer_fold_{fold}.pt")
         
@@ -400,7 +427,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=8)
     parser.add_argument("--splits", type=int, default=3)

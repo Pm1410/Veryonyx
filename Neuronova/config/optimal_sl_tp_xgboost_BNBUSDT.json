@@ -1,0 +1,9 @@
+{
+    "symbol": "BNBUSDT",
+    "model": "xgboost",
+    "use_dynamic": true,
+    "tp": 1.0,
+    "sl": 1.0,
+    "expected_return_pct": 0.0,
+    "sharpe": 0.0
+}

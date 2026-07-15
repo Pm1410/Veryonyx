@@ -1,0 +1,9 @@
+{
+    "symbol": "DOGEUSDT",
+    "model": "dreamer",
+    "use_dynamic": false,
+    "tp": 0.01,
+    "sl": 0.01,
+    "expected_return_pct": 0.0,
+    "sharpe": 0.0
+}

@@ -239,7 +239,7 @@ def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
 if __name__=="__main__":
     import argparse
     p=argparse.ArgumentParser()
-    p.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    p.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
     p.add_argument("--interval", default="15m")
     p.add_argument("--trials", type=int, default=15)
     p.add_argument("--splits", type=int, default=3)
