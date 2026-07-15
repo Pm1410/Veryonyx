@@ -330,9 +330,11 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
     X_val, y_val = X.iloc[train_end:val_end], y.iloc[train_end:val_end]
     X_calib, y_calib = X.iloc[val_end:], y.iloc[val_end:]
 
-    from sklearn.utils.class_weight import compute_sample_weight
-    class_weights = {0: 1.0, 1: 2.0, 2: 1.0}  # boost Long slightly
-    sample_weights = compute_sample_weight(class_weight=class_weights, y=y_train)
+    from sklearn.utils.class_weight import compute_class_weight
+    classes = np.array([0, 1, 2])
+    cw = compute_class_weight('balanced', classes=classes, y=y_train)
+    class_weights = dict(zip(classes, cw))
+    sample_weights = np.array([class_weights[c] for c in y_train])
 
 
     # --- HPO subsample for speed (50k rows max, stratified by time) ---
@@ -381,16 +383,13 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
                 eval_set=[(X_va, y_va)],
                 callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)]
             )
-
             proba = model.predict_proba(X_va)
-            preds_cls = np.argmax(proba, axis=1)
             ll = log_loss(y_va, proba, labels=[0, 1, 2])
-            # Neutral F1 penalty: King should aggregate uncertainty into abstention
-            # signals. Target King neutral recall 0.35-0.45 with precision >0.55.
-            # Weight 0.3 (stronger than submodels because King owns abstention).
-            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
-            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
-            scores.append(ll - 0.3 * neutral_f1_val)
+            
+            # Add explicit macro_f1 bonus (pressure for Short/Long recall)
+            preds = np.argmax(proba, axis=1)
+            f1 = f1_score(y_va, preds, average="macro")
+            scores.append(ll - 0.3 * f1)
 
         return np.mean(scores)
 
@@ -509,7 +508,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BTCUSDT","DOGEUSDT", "ETHUSDT","AVAXUSDT","BNBUSDT","SOLUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
     parser.add_argument("--trials", type=int, default=10)
     parser.add_argument("--splits", type=int, default=4)

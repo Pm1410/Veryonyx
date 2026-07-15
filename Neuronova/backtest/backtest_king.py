@@ -138,7 +138,8 @@ def underwater_pct(curve):
 def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
              conf_min=CONFIDENCE_MIN, hold_period=HOLD_PERIOD,
              use_dynamic=False, tp_mult=2.0, sl_mult=1.0, symbol=None,
-             vol_thresh_override=None, oi_thresh_override=None):
+             vol_thresh_override=None, oi_thresh_override=None,
+             skip_veil_r=False):
 
     merged = price_df.join(pred_df[["prob_down", "prob_neutral", "prob_up"]], how="inner").dropna()
     if len(merged) < 500:
@@ -207,32 +208,37 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
             continue
 
         probs      = np.array([p_down[i], p_neut[i], p_up[i]])
-        signal     = int(np.argmax(probs))
+        # Prior-corrected signal: divide each class prob by its empirical base rate.
+        # Neutral base rate ~0.44, Long/Short ~0.28 each (from 2%/1% fixed labels).
+        # This prevents the model always picking Neutral just because it's the majority class.
+        PRIOR = np.array([0.284, 0.436, 0.280])  # [Short, Neutral, Long]
+        corrected = probs / PRIOR
+        signal     = int(np.argmax(corrected))
+        # Confidence = raw directional probability (not corrected — stays interpretable)
         confidence = float(probs[signal])
 
         if signal == 1 or confidence < conf_min:
             continue
 
-        # Enforce both confidence >= conf_min and Veil-R mask (vol > 0.75, oi < 0.25) simultaneously
-        is_veil_ok = False
-        is_bull_grind = False
-        
-        vol_thresh = vol_thresh_override if vol_thresh_override is not None else (0.85 if symbol == "SOLUSDT" else 0.75)
-        oi_thresh = oi_thresh_override if oi_thresh_override is not None else (0.15 if symbol == "SOLUSDT" else 0.25)
-        
-        if "vol_percentile_30h" in merged.columns and "oi_delta_percentile_30h" in merged.columns:
-            # Capitulation engine
-            is_veil_ok = (confidence >= conf_min) and (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+        # Enforce Veil-R mask (vol > 0.75, oi < 0.25) — skipped for meta-ensemble models
+        # which have already internalized regime detection across 9 base learners.
+        if not skip_veil_r:
+            is_veil_ok = False
+            is_bull_grind = False
             
-            # Slow grinding uptrend engine
-            if signal == 2 and (confidence >= conf_min): # LONG
-                if closes[i] > ema50[i] > ema200[i] and vol_pct_30h[i] < 0.60:
-                    is_bull_grind = True
-        else:
-            is_veil_ok = (confidence >= conf_min) and (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+            vol_thresh = vol_thresh_override if vol_thresh_override is not None else (0.85 if symbol == "SOLUSDT" else 0.75)
+            oi_thresh = oi_thresh_override if oi_thresh_override is not None else (0.15 if symbol == "SOLUSDT" else 0.25)
             
-        if not (is_veil_ok or is_bull_grind):
-            continue
+            if "vol_percentile_30h" in merged.columns and "oi_delta_percentile_30h" in merged.columns:
+                is_veil_ok = (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+                if signal == 2:
+                    if closes[i] > ema50[i] > ema200[i] and vol_pct_30h[i] < 0.60:
+                        is_bull_grind = True
+            else:
+                is_veil_ok = (vol_pct_30h[i] > vol_thresh) and (oi_pct_30h[i] < oi_thresh)
+                
+            if not (is_veil_ok or is_bull_grind):
+                continue
 
         # Confidence-tier size multiplier
         size_mult = 0.0
@@ -297,34 +303,18 @@ def simulate(price_df, pred_df, tp=TAKE_PROFIT, sl=STOP_LOSS,
             if direction == 1:
                 sl_hit_px = entry_px * (1 - curr_sl)
                 tp_hit_px = entry_px * (1 + curr_tp)
-                partial_hit_px = entry_px * (1 + curr_tp * 0.50)
                 
                 if bar_lo <= sl_hit_px:
                     exit_px = sl_hit_px; hit_sl = True; exit_h = h; exit_reason = "SL"; break
-                
-                # Partial profit lock 50%
-                if not partial_taken and bar_hi >= partial_hit_px:
-                    partial_taken = True
-                    banked_pnl = ((curr_tp * 0.50) - FEE) * (original_kelly * 0.5)
-                    curr_sl = -(FEE * 2)  # breakeven
-                    kelly = original_kelly * 0.5
                     
                 if bar_hi >= tp_hit_px:
                     exit_px = tp_hit_px; hit_tp = True; exit_h = h; exit_reason = "TP"; break
             else:
                 sl_hit_px = entry_px * (1 + curr_sl)
                 tp_hit_px = entry_px * (1 - curr_tp)
-                partial_hit_px = entry_px * (1 - curr_tp * 0.50)
                 
                 if bar_hi >= sl_hit_px:
                     exit_px = sl_hit_px; hit_sl = True; exit_h = h; exit_reason = "SL"; break
-                
-                # Partial profit lock 50%
-                if not partial_taken and bar_lo <= partial_hit_px:
-                    partial_taken = True
-                    banked_pnl = ((curr_tp * 0.50) - FEE) * (original_kelly * 0.5)
-                    curr_sl = -(FEE * 2)  # breakeven
-                    kelly = original_kelly * 0.5
                     
                 if bar_lo <= tp_hit_px:
                     exit_px = tp_hit_px; hit_tp = True; exit_h = h; exit_reason = "TP"; break
@@ -592,9 +582,13 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use
         price_df["vol_percentile_30h"] = 1.0
         price_df["oi_delta_percentile_30h"] = 0.0
 
+    # king_meta has already internalized vol/OI regime features during training.
+    # Skip the Veil-R capitulation filter to avoid double-filtering its directional signals.
+    is_meta = model in ("king_meta", "meta_king")
     stats    = simulate(price_df, pred_df, tp=tp, sl=sl, conf_min=conf_min,
                         use_dynamic=use_dynamic, tp_mult=tp_mult, sl_mult=sl_mult, symbol=symbol,
-                        vol_thresh_override=vol_thresh, oi_thresh_override=oi_thresh)
+                        vol_thresh_override=vol_thresh, oi_thresh_override=oi_thresh,
+                        skip_veil_r=is_meta)
  
     print("\n" + "═" * 64)
     print(f"  🧠 BACKTEST RESULTS: {model} — {symbol} {interval}")
@@ -635,7 +629,7 @@ def run_king_backtest(symbol, interval, tp, sl, conf_min, model="king_meta", use
  
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="🧠 Model Stress Test Backtest Engine")
-    parser.add_argument("--symbols",  nargs="+", default=["BTCUSDT", "BNBUSDT", "SOLUSDT", "ETHUSDT","AVAXUSDT","DOGEUSDT"])
+    parser.add_argument("--symbols",  nargs="+", default=["BNBUSDT"])
     parser.add_argument("--interval", type=str,   default="15m")
     parser.add_argument("--model",    type=str,   default="king_meta", help="Model key to load predictions for")
     parser.add_argument("--tp",       type=float, default=TAKE_PROFIT)
