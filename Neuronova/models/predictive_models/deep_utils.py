@@ -175,14 +175,20 @@ def get_warmup_cosine_scheduler(optimizer, warmup_steps, total_steps):
 # Dataset
 # ---------------------------------------------------------------------------
 class SequenceDataset(Dataset):
-    def __init__(self, X, y=None):
-        self.X = torch.tensor(X, dtype=torch.float32)
-        self.y = torch.tensor(y, dtype=torch.long) if y is not None else None
+    def __init__(self, X, y=None, indices=None):
+        self.X = X
+        self.y = y
+        self.indices = indices if indices is not None else np.arange(len(X))
 
-    def __len__(self): return len(self.X)
+    def __len__(self): return len(self.indices)
 
     def __getitem__(self, idx):
-        return (self.X[idx], self.y[idx]) if self.y is not None else self.X[idx]
+        real_idx = self.indices[idx]
+        x_val = torch.as_tensor(self.X[real_idx], dtype=torch.float32)
+        if self.y is not None:
+            y_val = torch.as_tensor(self.y[real_idx], dtype=torch.long)
+            return x_val, y_val
+        return x_val
 
 
 # ---------------------------------------------------------------------------

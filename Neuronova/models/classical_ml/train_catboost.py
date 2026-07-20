@@ -52,7 +52,7 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     return splits
 
 def load_data(symbol, interval):
-    df = pd.read_parquet(f"data/{symbol}/{interval}/labeled.parquet")
+    df = pd.read_parquet(f"data/{symbol}/{interval}/labeled_elite.parquet")
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         
@@ -85,9 +85,9 @@ def load_data(symbol, interval):
     return X, y
 
 def compute_weights(y):
-    # Hedge fund calibration target: 2.0 is selective, not blunt.
-    # Neutral recall will improve without collapsing Long/Short recall.
-    return {0: 1.0, 1: 2.0, 2: 1.0}
+    # Auto-balance to punish the majority class (Neutral) and boost minority (Long/Short)
+    w = compute_class_weight('balanced', classes=np.array([0, 1, 2]), y=y)
+    return {0: w[0], 1: w[1], 2: w[2]}
 
 def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
     enforce_gpu()
@@ -142,10 +142,9 @@ def train_catboost_final(symbol, interval, n_trials=15, n_splits=3):
             proba = m.predict_proba(X.iloc[va_idx])
             preds_cls = np.argmax(proba, axis=1)
             ll = log_loss(y.iloc[va_idx], proba, labels=[0, 1, 2])
-            # Neutral F1 bonus: same minimise-logloss-minus-neutral_f1 pattern as LGBM
-            neutral_f1 = f1_score(y.iloc[va_idx], preds_cls, labels=[1], average=None, zero_division=0)
-            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
-            scores.append(ll - 0.2 * neutral_f1_val)
+            # Macro F1 bonus: forces model to care about minority classes (Long/Short)
+            macro_f1 = f1_score(y.iloc[va_idx], preds_cls, average='macro', zero_division=0)
+            scores.append(ll - 0.3 * macro_f1)
 
         return np.mean(scores) if scores else 10.0
 

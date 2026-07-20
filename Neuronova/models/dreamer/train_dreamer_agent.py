@@ -249,9 +249,9 @@ def train_offline_ppo():
     for symbol, timeframes in symbol_timeframes.items():
         for tf in timeframes:
             try:
-                labeled_path = os.path.join(ROOT, "data", symbol, tf, "labeled.parquet")
+                labeled_path = os.path.join(ROOT, "data", symbol, tf, "labeled_elite.parquet")
                 if not os.path.exists(labeled_path):
-                    _log.warning(f"⚠️ Missing labeled.parquet for {symbol}-{tf} soft pred generation.")
+                    _log.warning(f"⚠️ Missing labeled_elite.parquet for {symbol}-{tf} soft pred generation.")
                     continue
 
                 df_labeled = pd.read_parquet(labeled_path)

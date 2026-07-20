@@ -42,7 +42,7 @@ def sharpe_ratio(returns: np.ndarray, freq: float = 1.0):
     std = returns.std()
     return 0.0 if std == 0 or np.isnan(std) else (returns.mean() / std) * np.sqrt(freq)
 
-def load_df_dict(symbols, timeframes, data_folder="Neuronova/data", filename="labeled.parquet"):
+def load_df_dict(symbols, timeframes, data_folder="Neuronova/data", filename="labeled_elite.parquet"):
     df_dict = {}
     for symbol in symbols:
         df_dict[symbol] = {}

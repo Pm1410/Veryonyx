@@ -68,7 +68,7 @@ def check_data_integrity(X: pd.DataFrame, y: pd.Series):
     logging.info(f"✅ Passed data checks. Classes: {y.value_counts().to_dict()}")
 
 def load_data(symbol: str, interval: str) -> Tuple[pd.DataFrame, pd.Series]:
-    path = f"data/{symbol}/{interval}/labeled.parquet"
+    path = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(path):
         raise FileNotFoundError(f"❌ File not found: {path}")
     df = pd.read_parquet(path)

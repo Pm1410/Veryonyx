@@ -13,7 +13,7 @@ def compute_correlations():
     print("🔄 Loading price data for all symbols...")
     price_series = {}
     for symbol in symbols:
-        path = f"data/{symbol}/{interval}/labeled.parquet"
+        path = f"data/{symbol}/{interval}/labeled_elite.parquet"
         if os.path.exists(path):
             df = pd.read_parquet(path)
             if "timestamp" in df.columns:

@@ -20,7 +20,7 @@ def load_tp_sl_preds(symbol, interval="15m"):
     return pd.read_csv(os.path.join(PRED_PATH, f"{symbol}_{interval}_tp_sl_preds.csv"))
 
 def load_price_data(symbol, interval="15m"):
-    return pd.read_parquet(os.path.join(ROOT, "data", symbol, interval, "labeled.parquet"))
+    return pd.read_parquet(os.path.join(ROOT, "data", symbol, interval, "labeled_elite.parquet"))
 
 # === DRAWDOWN ===
 def max_drawdown(equity):

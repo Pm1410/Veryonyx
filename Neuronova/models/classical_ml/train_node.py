@@ -77,7 +77,7 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
     return splits
 
 def load_data(symbol="BTCUSDT", interval="15m"):
-    path = f"data/{symbol}/{interval}/labeled.parquet"
+    path = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(path):
         raise FileNotFoundError(f"Feature file not found: {path}")
     df = pd.read_parquet(path)

@@ -253,7 +253,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
 def train_lstm_organism(symbol="BTCUSDT", interval="15m", seq_len=96, encoder="ssl", n_trials=10, n_splits=3):
     logging.info(f"\n🚀 Forging Deep LSTM Organism (SSL+Raw fusion) for {symbol} {interval}")
 
-    input_file = f"data/{symbol}/{interval}/labeled.parquet"
+    input_file = f"data/{symbol}/{interval}/labeled_elite.parquet"
     df = pd.read_parquet(input_file)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])

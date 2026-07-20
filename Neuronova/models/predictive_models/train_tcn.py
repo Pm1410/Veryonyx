@@ -17,6 +17,7 @@ import torch
 import torch.nn as nn
 import optuna
 from sklearn.metrics import accuracy_score, classification_report, log_loss, f1_score
+from sklearn.utils.class_weight import compute_sample_weight
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if PROJECT_ROOT not in sys.path:
@@ -94,7 +95,7 @@ def train_tcn_organism(symbol="BTCUSDT", interval="15m", seq_len=96,
                        encoder="ssl", n_trials=6, n_splits=3):
     logging.info(f"\n🚀 TCN (SSL+Raw fusion) for {symbol} {interval}")
 
-    df = pd.read_parquet(f"data/{symbol}/{interval}/labeled.parquet")
+    df = pd.read_parquet(f"data/{symbol}/{interval}/labeled_elite.parquet")
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
 
@@ -102,9 +103,6 @@ def train_tcn_organism(symbol="BTCUSDT", interval="15m", seq_len=96,
     X_seq, y_seq, ts_seq = create_sequences(X_all, y_all, timestamps, seq_len)
     logging.info(f"Generated {len(X_seq)} sequences × {X_seq.shape[2]} features.")
 
-    MAX = 80000
-    if len(X_seq) > MAX:
-        X_seq, y_seq, ts_seq = X_seq[-MAX:], y_seq[-MAX:], ts_seq[-MAX:]
 
     input_dim = X_seq.shape[2]
     # Asymmetric Focal Loss: neutral (class 1) gets gamma_pos=0 (pure CE),
@@ -130,7 +128,12 @@ def train_tcn_organism(symbol="BTCUSDT", interval="15m", seq_len=96,
         splits = get_purged_cv_splits(len(Xh), n_splits=1, embargo=32 + seq_len)
         f1_scores = []
         for tr, va in splits:
-            tl, vl = make_loaders(Xh[tr], yh[tr], Xh[va], yh[va], p["batch_size"])
+            sw = compute_sample_weight("balanced", yh[tr])
+            tl = torch.utils.data.DataLoader(SequenceDataset(Xh, yh, indices=tr), batch_size=p["batch_size"],
+                            sampler=torch.utils.data.WeightedRandomSampler(sw, len(sw)),
+                            num_workers=0, pin_memory=True)
+            vl = torch.utils.data.DataLoader(SequenceDataset(Xh, yh, indices=va), batch_size=p["batch_size"] * 2,
+                            shuffle=False, num_workers=0, pin_memory=True)
             m = TCNClassifier(input_dim, p).to(device)
             opt = torch.optim.AdamW(m.parameters(), lr=p["lr"], weight_decay=p["weight_decay"])
             sched = get_warmup_cosine_scheduler(opt, len(tl), len(tl) * 10)
@@ -157,7 +160,12 @@ def train_tcn_organism(symbol="BTCUSDT", interval="15m", seq_len=96,
 
     for fold, (tr_idx, va_idx) in enumerate(splits):
         logging.info(f"Training Deep Fold {fold+1}/{n_splits}...")
-        tl, vl = make_loaders(X_seq[tr_idx], y_seq[tr_idx], X_seq[va_idx], y_seq[va_idx], bp["batch_size"])
+        sw = compute_sample_weight("balanced", y_seq[tr_idx])
+        tl = torch.utils.data.DataLoader(SequenceDataset(X_seq, y_seq, indices=tr_idx), batch_size=bp["batch_size"],
+                        sampler=torch.utils.data.WeightedRandomSampler(sw, len(sw)),
+                        num_workers=0, pin_memory=True)
+        vl = torch.utils.data.DataLoader(SequenceDataset(X_seq, y_seq, indices=va_idx), batch_size=bp["batch_size"] * 2,
+                        shuffle=False, num_workers=0, pin_memory=True)
         m = TCNClassifier(input_dim, bp).to(device)
         opt = torch.optim.AdamW(m.parameters(), lr=bp["lr"], weight_decay=bp["weight_decay"])
         sched = get_warmup_cosine_scheduler(opt, len(tl) * 3, len(tl) * 60)
@@ -193,7 +201,7 @@ def train_tcn_organism(symbol="BTCUSDT", interval="15m", seq_len=96,
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser()
-    p.add_argument("--symbols", nargs="+", default=["BTCUSDT"])
+    p.add_argument("--symbols", nargs="+", default=[  "ETHUSDT","BNBUSDT","SOLUSDT","AVAXUSDT","DOGEUSDT"])
     p.add_argument("--interval", default="15m")
     p.add_argument("--seq_len", type=int, default=96)
     p.add_argument("--encoder", default="ssl")

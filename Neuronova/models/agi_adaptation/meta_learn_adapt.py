@@ -42,7 +42,7 @@ class MetaTimeSeriesDataset(Dataset):
         return self.X[idx], self.y[idx]
 
 def prepare_symbol_dataset(symbol, interval="15m"):
-    path = os.path.join(DATA_DIR, symbol, interval, "labeled.parquet")
+    path = os.path.join(DATA_DIR, symbol, interval, "labeled_elite.parquet")
     df = pd.read_parquet(path)
     feature_cols = [c for c in df.columns if c not in ["symbol", "timestamp", "target"]]
     X = df[feature_cols].values

@@ -81,7 +81,7 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=20):
     return splits
 
 def load_data(symbol="BTCUSDT", interval="15m"):
-    path = f"data/{symbol}/{interval}/labeled.parquet"
+    path = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(path):
         raise FileNotFoundError(f"Feature file not found: {path}")
         
@@ -198,9 +198,8 @@ def train_ngboost_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_spli
             preds = model.predict_proba(X_va)
             preds_cls = np.argmax(preds, axis=1)
             ll = log_loss(y_va, preds, labels=[0, 1, 2])
-            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
-            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
-            cv_scores.append(ll - 0.2 * neutral_f1_val)
+            macro_f1 = f1_score(y_va, preds_cls, average='macro', zero_division=0)
+            cv_scores.append(ll - 0.3 * macro_f1)
             
         return np.mean(cv_scores)
 

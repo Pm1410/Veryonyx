@@ -44,7 +44,7 @@ def load_data(symbol, interval, root_dir):
     """
     Loads data and separates X, y, and metadata for profit calculations.
     """
-    path = os.path.join(root_dir, symbol, interval, "labeled.parquet")
+    path = os.path.join(root_dir, symbol, interval, "labeled_elite.parquet")
     df = pd.read_parquet(path)
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])

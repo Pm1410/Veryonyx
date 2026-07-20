@@ -56,7 +56,7 @@ def load_king(symbol):
     return df
 
 def load_labeled(symbol):
-    path = os.path.join(BASE, "data", symbol, TF, "labeled.parquet")
+    path = os.path.join(BASE, "data", symbol, TF, "labeled_elite.parquet")
     df = pd.read_parquet(path)
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     return df

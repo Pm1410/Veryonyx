@@ -41,7 +41,7 @@ if [ ${#SKIP_TASKS[@]} -gt 0 ]; then
 fi
 echo "=========================================="
 
-SYMBOLS=("BNBUSDT")
+SYMBOLS=("BNBUSDT" "BTCUSDT" "ETHUSDT" "SOLUSDT" "DOGEUSDT" "AVAXUSDT")
 INTERVAL="15m"
 
 # --- Task Runner Function ---
@@ -103,7 +103,7 @@ for sym in "${SYMBOLS[@]}"; do
         python3 models/representation_learning/train_ssl_encoder.py \
             --symbol $sym \
             --timeframe $INTERVAL \
-            --input data/$sym/$INTERVAL/labeled.parquet \
+            --input data/$sym/$INTERVAL/labeled_elite.parquet \
             --output "models/trained/Assets/$sym/$INTERVAL/Representation Learning/ssl_encoder/${sym}_${INTERVAL}_encoder.pth"
 done
 

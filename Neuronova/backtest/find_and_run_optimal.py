@@ -9,7 +9,7 @@ os.chdir(PROJECT_ROOT)
 
 from backtest.backtest_king import load_predictions, load_prices, simulate, run_king_backtest
 
-SYMBOLS = ["BNBUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT"]
+SYMBOLS = ["AVAXUSDT", "BNBUSDT", "BTCUSDT", "DOGEUSDT", "ETHUSDT", "SOLUSDT"]
 INTERVAL = "15m"
 CONF_MIN_OPTIONS = [0.50, 0.55, 0.60]
 TP_MULT_OPTIONS = [1.0, 1.5, 2.0, 2.5]

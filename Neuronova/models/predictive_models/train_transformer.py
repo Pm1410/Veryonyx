@@ -227,7 +227,7 @@ def train_transformer_organism(symbol="BTCUSDT", interval="15m", seq_len=96, n_t
     logging.info(f"\n🚀 Forging Limit-Pushing SSL Transformer (Adv) Deep Ensemble for {symbol}-{interval}")
 
     base = "."
-    LABEL_FILE = f"{base}/data/{symbol}/{interval}/labeled.parquet"
+    LABEL_FILE = f"{base}/data/{symbol}/{interval}/labeled_elite.parquet"
 
     if not os.path.exists(LABEL_FILE):
         logging.error(f"❌ Required data missing. Ensure SSL pretraining ran.")

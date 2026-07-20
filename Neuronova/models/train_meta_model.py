@@ -10,6 +10,7 @@ import optuna
 
 import xgboost as xgb
 import lightgbm as lgb
+from catboost import CatBoostClassifier, Pool
 from sklearn.metrics import classification_report, accuracy_score, confusion_matrix, log_loss, f1_score
 from sklearn.isotonic import IsotonicRegression
 from sklearn.calibration import CalibratedClassifierCV
@@ -162,7 +163,7 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
             X_preds[col] = pd.to_numeric(X_preds[col], errors="coerce")
     
     # 2. Load original market features
-    label_path = f"data/{symbol}/{interval}/labeled.parquet"
+    label_path = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(label_path):
          raise FileNotFoundError(f"❌ Cannot find labels/features at {label_path}")
          
@@ -301,7 +302,7 @@ def load_and_merge_data(symbol, interval, pure_ensemble=False):
 # === Training Logic ===
 def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, pure_ensemble=False):
     # 0. Verify subordinate OOF timestamps are newer than the features parquet
-    features_parquet = f"data/{symbol}/{interval}/labeled.parquet"
+    features_parquet = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if os.path.exists(features_parquet):
         feat_time = os.path.getmtime(features_parquet)
         base_dir = f"data/processed/{symbol}/{interval}/soft_preds"
@@ -333,6 +334,15 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
     from sklearn.utils.class_weight import compute_class_weight
     classes = np.array([0, 1, 2])
     cw = compute_class_weight('balanced', classes=classes, y=y_train)
+    
+    # ── UNIVERSAL CONVICTION PENALTY (Fixing the Altcoin Weighting bug) ─────
+    # We apply this universally to force the King to take directional risks 
+    # instead of playing it safe with the neutral class on ALL symbols.
+    logging.info(f"⚖️ Applied Directional Amplification for {symbol}: Penalizing Neutral")
+    cw[1] *= 0.25  # Heavily penalize neutral class
+    cw[0] *= 1.25  # Amplify short
+    cw[2] *= 1.25  # Amplify long
+
     class_weights = dict(zip(classes, cw))
     sample_weights = np.array([class_weights[c] for c in y_train])
 
@@ -343,28 +353,26 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         hpo_idx = np.linspace(0, len(X_train) - 1, HPO_ROWS, dtype=int)
         X_hpo = X_train.iloc[hpo_idx].reset_index(drop=True)
         y_hpo = y_train.iloc[hpo_idx].reset_index(drop=True)
-        sw_hpo = compute_sample_weight(class_weight=class_weights, y=y_hpo)
+        # We compute sample weights for the HPO subset directly from class_weights
+        sw_hpo = np.array([class_weights[c] for c in y_hpo])
     else:
         X_hpo, y_hpo, sw_hpo = X_train, y_train, sample_weights
 
-    # Optuna Objective
+    # Optuna Objective using CatBoost (The Ultimate Stacker)
     def objective(trial):
         params = {
-            "objective": "multiclass",
-            "num_class": 3,
-            "metric": "multi_logloss",
-            "boosting_type": "gbdt",
+            "loss_function": "MultiClass",
+            "iterations": trial.suggest_int("iterations", 200, 1000),
             "learning_rate": trial.suggest_float("learning_rate", 0.005, 0.05, log=True),
-            "num_leaves": trial.suggest_int("num_leaves", 15, 255),
-            "max_depth": trial.suggest_int("max_depth", 3, 12),
-            "min_child_samples": trial.suggest_int("min_child_samples", 10, 500),
-            "subsample": trial.suggest_float("subsample", 0.4, 0.9),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.2, 0.8),
-            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 50.0, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 50.0, log=True),
-            "n_estimators": trial.suggest_int("n_estimators", 200, 1500),
-            "verbose": -1,
-            "n_jobs": -1
+            # CRITICAL: Meta-learners must be SHALLOW to prevent destroying base model edge
+            "depth": trial.suggest_int("depth", 3, 6), 
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 30.0, log=True),
+            "random_strength": trial.suggest_float("random_strength", 0.0, 2.0),
+            "subsample": trial.suggest_float("subsample", 0.5, 0.95),
+            "colsample_bylevel": trial.suggest_float("colsample_bylevel", 0.3, 0.9),
+            "bootstrap_type": "Bernoulli",
+            "verbose": False,
+            "task_type": "CPU"
         }
 
         # Fast 2-fold tuning on training subsample
@@ -375,18 +383,21 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
             X_tr, y_tr = X_hpo.iloc[tr_idx], y_hpo.iloc[tr_idx]
             X_va, y_va = X_hpo.iloc[va_idx], y_hpo.iloc[va_idx]
             sw_tr = sw_hpo[tr_idx]
+            sw_va = sw_hpo[va_idx]
 
-            model = lgb.LGBMClassifier(**params)
+            eval_pool = Pool(X_va, y_va, weight=sw_va)
+            model = CatBoostClassifier(**params)
             model.fit(
                 X_tr, y_tr,
                 sample_weight=sw_tr,
-                eval_set=[(X_va, y_va)],
-                callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)]
+                eval_set=eval_pool,
+                early_stopping_rounds=30,
+                verbose=False
             )
             proba = model.predict_proba(X_va)
-            ll = log_loss(y_va, proba, labels=[0, 1, 2])
+            ll = log_loss(y_va, proba, sample_weight=sw_va, labels=[0, 1, 2])
             
-            # Add explicit macro_f1 bonus (pressure for Short/Long recall)
+            # Add explicit macro_f1 bonus
             preds = np.argmax(proba, axis=1)
             f1 = f1_score(y_va, preds, average="macro")
             scores.append(ll - 0.3 * f1)
@@ -394,17 +405,15 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         return np.mean(scores)
 
     logging.info(f"Starting the King's Architecture Search ({n_trials} trials)...")
-    study = optuna.create_study(direction="minimize")  # minimise: logloss - 0.3*neutral_f1
-    study.optimize(objective, n_trials=40)
+    study = optuna.create_study(direction="minimize")
+    study.optimize(objective, n_trials=n_trials)  # Use n_trials from args
     
     best_params = study.best_params
     best_params.update({
-        "objective": "multiclass",
-        "num_class": 3,
-        "metric": "multi_logloss",
-        "boosting_type": "gbdt",
-        "verbose": -1,
-        "n_jobs": -1
+        "loss_function": "MultiClass",
+        "bootstrap_type": "Bernoulli",
+        "verbose": False,
+        "task_type": "CPU"
     })
     
     logging.info(f"🏆 The King has finalized its mental architecture:\n{best_params}")
@@ -427,14 +436,17 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
         X_tr, y_tr = X_train.iloc[tr_idx], y_train.iloc[tr_idx]
         X_va, y_va = X_train.iloc[va_idx], y_train.iloc[va_idx]
         sw_tr = sample_weights[tr_idx]
+        sw_va = sample_weights[va_idx]
         
-        best_params["random_state"] = 42 + fold
-        model = lgb.LGBMClassifier(**best_params)
+        eval_pool = Pool(X_va, y_va, weight=sw_va)
+        best_params["random_seed"] = 42 + fold
+        model = CatBoostClassifier(**best_params)
         model.fit(
             X_tr, y_tr,
             sample_weight=sw_tr,
-            eval_set=[(X_va, y_va)],
-            callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)]
+            eval_set=eval_pool,
+            early_stopping_rounds=50,
+            verbose=False
         )
         
         # OOF prediction for training fold
@@ -479,7 +491,7 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
     logging.info(f"\n{classification_report(calib_y, calib_preds_class, zero_division=0)}")
 
     # King's Cognitive Priorities (Feature Importances)
-    f_imps = [m.feature_importances_ for m in models]
+    f_imps = [m.get_feature_importance() for m in models]
     avg_imp = np.mean(f_imps, axis=0)
     imp_df = pd.DataFrame({"feature": X.columns, "importance": avg_imp})
     top_features = imp_df.sort_values("importance", ascending=False).head(20)
@@ -508,10 +520,10 @@ def train_king_meta(symbol="BTCUSDT", interval="15m", n_trials=10, n_splits=4, p
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT"])
+    parser.add_argument("--symbols", nargs="+", default=["BNBUSDT", "BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT", "AVAXUSDT"])
     parser.add_argument("--interval", type=str, default="15m")
-    parser.add_argument("--trials", type=int, default=10)
-    parser.add_argument("--splits", type=int, default=4)
+    parser.add_argument("--trials", type=int, default=100)
+    parser.add_argument("--splits", type=int, default=5)
     parser.add_argument("--pure-ensemble", action="store_true", help="Drop raw features, use only submodel outputs")
     args = parser.parse_args()
 

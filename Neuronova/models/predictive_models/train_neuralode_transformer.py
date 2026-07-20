@@ -206,7 +206,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler, criterio
 def train_neuralode_organism(symbol="BTCUSDT", interval="15m", seq_len=36, n_trials=15, n_splits=3):
     logging.info(f"\n🚀 Forging Limit-Pushing Augmented Neural ODE Deep Ensemble for {symbol}-{interval}")
 
-    data_path = f"data/{symbol}/{interval}/labeled.parquet"
+    data_path = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(data_path):
         logging.error(f"❌ Missing data: {data_path}")
         return

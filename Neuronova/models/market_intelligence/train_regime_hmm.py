@@ -49,7 +49,7 @@ def train_regime_hmm_organism(symbol="BTCUSDT", interval="15m", n_components=3):
     logging.info(f"\n🚀 Forging Regime HMM context detector for {symbol} {interval}")
 
     # Load data
-    input_file = f"data/{symbol}/{interval}/labeled.parquet"
+    input_file = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(input_file):
         raise FileNotFoundError(f"❌ File not found: {input_file}")
 

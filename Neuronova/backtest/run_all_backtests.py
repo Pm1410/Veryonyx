@@ -16,7 +16,7 @@ os.makedirs(os.path.dirname(SUMMARY_SAVE_PATH), exist_ok=True)
 
 # === LOADERS ===
 def load_prices(symbol, interval):
-    return pd.read_parquet(os.path.join(PRICE_PATH, symbol, interval, "labeled.parquet"))
+    return pd.read_parquet(os.path.join(PRICE_PATH, symbol, interval, "labeled_elite.parquet"))
 
 def load_class_probs(symbol, interval):
     return pd.read_csv(os.path.join(PRED_PATH, f"{symbol}_{interval}_soft.csv"))

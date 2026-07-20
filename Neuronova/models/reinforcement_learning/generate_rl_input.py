@@ -14,7 +14,7 @@ def load_rl_input_data(symbols=SYMBOLS, timeframes=TIMEFRAMES) -> dict:
     for symbol in symbols:
         rl_data[symbol] = {}
         for tf in timeframes:
-            label_path = os.path.join(DATA_FOLDER, symbol, tf, "labeled.parquet")
+            label_path = os.path.join(DATA_FOLDER, symbol, tf, "labeled_elite.parquet")
             imagined_path = os.path.join(DATA_FOLDER, symbol, tf, "imagined_pnl.parquet")
             
             if not os.path.exists(label_path):

@@ -89,7 +89,7 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
     logging.info(f"\n🚀 Forging TabNet Organism for {symbol} {interval}")
 
     # Load data
-    input_file = f"data/{symbol}/{interval}/labeled.parquet"
+    input_file = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(input_file):
         raise FileNotFoundError(f"❌ File not found: {input_file}")
 
@@ -183,10 +183,9 @@ def train_tabnet_organism(symbol="BTCUSDT", interval="15m", n_trials=20, n_split
             val_preds = clf.predict_proba(X_va)
             preds_cls = np.argmax(val_preds, axis=1)
             ll = log_loss(y_va, val_preds, labels=[0, 1, 2])
-            # Neutral F1 bonus: precision-recall balance on neutral class
-            neutral_f1 = f1_score(y_va, preds_cls, labels=[1], average=None, zero_division=0)
-            neutral_f1_val = neutral_f1[0] if len(neutral_f1) > 0 else 0.0
-            cv_scores.append(ll - 0.2 * neutral_f1_val)
+            # Macro F1 bonus: forces model to care about minority classes (Long/Short)
+            macro_f1 = f1_score(y_va, preds_cls, average='macro', zero_division=0)
+            cv_scores.append(ll - 0.3 * macro_f1)
 
         return np.mean(cv_scores)
 

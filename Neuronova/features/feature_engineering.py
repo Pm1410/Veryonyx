@@ -157,6 +157,9 @@ def build_all_features(
                 direction="backward"
             )
             if "funding_rate" in df.columns:
+                raw_nan_frac = df["funding_rate"].isna().mean()
+                if raw_nan_frac > 0.05:
+                    print(f"⚠️ funding_rate: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                 df["funding_rate"] = df["funding_rate"].ffill().fillna(0.0)
                 
                 # Dynamic timeframe calculation
@@ -196,6 +199,9 @@ def build_all_features(
             # Forward fill the metrics (like open interest, long_short_ratio) and fill remaining NaNs
             for col in metrics_df.columns:
                 if col != "timestamp" and col in df.columns:
+                    raw_nan_frac = df[col].isna().mean()
+                    if raw_nan_frac > 0.05:
+                        print(f"⚠️ {col}: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                     df[col] = df[col].ffill().bfill().fillna(0.0)
                     
             # --- NEW TIER 1 OI FEATURES ---
@@ -242,6 +248,9 @@ def build_all_features(
                 b_fund = pd.read_parquet(btc_funding)[['timestamp', 'funding_rate']].rename(columns={'funding_rate': 'btc_funding_rate'})
                 b_fund['timestamp'] = pd.to_datetime(b_fund['timestamp'])
                 df = pd.merge_asof(df.sort_values("timestamp"), b_fund.sort_values("timestamp"), on="timestamp", direction="backward")
+                raw_nan_frac = df['btc_funding_rate'].isna().mean()
+                if raw_nan_frac > 0.05:
+                    print(f"⚠️ btc_funding_rate: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                 df['btc_funding_rate'] = df['btc_funding_rate'].ffill().fillna(0.0)
                 
             # 2. BTC Open Interest Z-Score & Liq Ratio
@@ -250,6 +259,9 @@ def build_all_features(
                 b_met = pd.read_parquet(btc_metrics)[['timestamp', 'sum_open_interest_value']].rename(columns={'sum_open_interest_value': 'btc_oi'})
                 b_met['timestamp'] = pd.to_datetime(b_met['timestamp'])
                 df = pd.merge_asof(df.sort_values("timestamp"), b_met.sort_values("timestamp"), on="timestamp", direction="backward")
+                raw_nan_frac = df['btc_oi'].isna().mean()
+                if raw_nan_frac > 0.05:
+                    print(f"⚠️ btc_oi: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                 df['btc_oi'] = df['btc_oi'].ffill().fillna(0.0)
                 df['btc_oi_zscore_24h'] = (df['btc_oi'] - df['btc_oi'].rolling(c_24h).mean().bfill()) / (df['btc_oi'].rolling(c_24h).std().bfill().fillna(1e-8) + 1e-8)
                 
@@ -277,12 +289,24 @@ def build_all_features(
         
         # IV/RV Spread and Put/Call ratio require Deribit options data. We set up empty columns to maintain shape 
         # until the user wires in an options API key.
-        df['iv_btc_atm_1w'] = 0.0
-        df['iv_rv_spread_btc'] = 0.0
-        df['put_call_ratio_btc'] = 1.0
-        df['exchange_netflow_btc'] = 0.0
-        df['sopr_btc'] = 1.0
-        df['whale_transaction_count_24h'] = 0.0
+        for stub_col in ['iv_btc_atm_1w', 'iv_rv_spread_btc', 'put_call_ratio_btc', 'exchange_netflow_btc', 'sopr_btc', 'whale_transaction_count_24h']:
+            if stub_col not in df.columns or df[stub_col].isna().mean() == 1.0:
+                print(f"⚠️ {stub_col}: 100.0% NaN (Missing completely) before fill — check history coverage")
+        
+        df['iv_btc_atm_1w'] = df.get('iv_btc_atm_1w', 0.0)
+        df['iv_rv_spread_btc'] = df.get('iv_rv_spread_btc', 0.0)
+        df['put_call_ratio_btc'] = df.get('put_call_ratio_btc', 1.0)
+        df['exchange_netflow_btc'] = df.get('exchange_netflow_btc', 0.0)
+        df['sopr_btc'] = df.get('sopr_btc', 1.0)
+        df['whale_transaction_count_24h'] = df.get('whale_transaction_count_24h', 0.0)
+        
+        # Fill existing ones just in case they were partially merged earlier
+        df['iv_btc_atm_1w'] = df['iv_btc_atm_1w'].fillna(0.0)
+        df['iv_rv_spread_btc'] = df['iv_rv_spread_btc'].fillna(0.0)
+        df['put_call_ratio_btc'] = df['put_call_ratio_btc'].fillna(1.0)
+        df['exchange_netflow_btc'] = df['exchange_netflow_btc'].fillna(0.0)
+        df['sopr_btc'] = df['sopr_btc'].fillna(1.0)
+        df['whale_transaction_count_24h'] = df['whale_transaction_count_24h'].fillna(0.0)
         
     except Exception as e:
         print(f"[⚠] Whale proxy error: {e}")
@@ -329,6 +353,9 @@ def build_all_features(
                 direction="backward"
             )
             if "btc_dominance" in df.columns:
+                raw_nan_frac = df["btc_dominance"].isna().mean()
+                if raw_nan_frac > 0.05:
+                    print(f"⚠️ btc_dominance: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                 df["btc_dominance"] = df["btc_dominance"].ffill().bfill().fillna(0.0)
         except Exception as e:
             print(f"[⚠] BTC Dominance merge error: {e}")
@@ -385,14 +412,68 @@ def build_all_features(
                 )
                 
                 if name == "sentiment":
+                    raw_nan_frac = df["fear_greed_score"].isna().mean()
+                    if raw_nan_frac > 0.05:
+                        print(f"⚠️ fear_greed_score: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                     df["fear_greed_score"] = df["fear_greed_score"].ffill().fillna(0.5) # 0.5 is neutral
                 else:
                     col_name = f"{name}_value"
                     df[col_name] = pd.to_numeric(df[col_name], errors='coerce')
+                    raw_nan_frac = df[col_name].isna().mean()
+                    if raw_nan_frac > 0.05:
+                        print(f"⚠️ {col_name}: {raw_nan_frac:.1%} NaN before fill — check history coverage")
                     df[col_name] = df[col_name].ffill().bfill().fillna(0.0)
                     
     except Exception as e:
         print(f"[⚠] Macro/Sentiment merge error: {e}")
+
+    # === [8.5] Advanced Regime-Agnostic Quant Features ===
+    try:
+        print(f"🔬 Engineering Advanced Regime-Agnostic Features for {symbol}...")
+        tf_mins = 15
+        if timeframe.endswith('m'): tf_mins = int(timeframe[:-1])
+        elif timeframe.endswith('h'): tf_mins = int(timeframe[:-1]) * 60
+        elif timeframe.endswith('d'): tf_mins = int(timeframe[:-1]) * 1440
+        
+        # 1. Volatility-Adjusted Momentum (Normalize Indicators by ATR)
+        if "macd" in df.columns and "atr_14" in df.columns:
+            df["macd_vol_adj"] = df["macd"] / (df["atr_14"] + 1e-8)
+        if "macd_1h" in df.columns and "atr_14_1h" in df.columns:
+            df["macd_vol_adj_1h"] = df["macd_1h"] / (df["atr_14_1h"] + 1e-8)
+            
+        # 2. Regime-Relative Order Flow (Macro Delta)
+        # 30 days = 43200 mins
+        c_30d = max(1, int(43200 / tf_mins))
+        if "funding_rate" in df.columns:
+            df["funding_macro_delta"] = df["funding_rate"] - df["funding_rate"].rolling(c_30d).mean().bfill()
+        if "sum_open_interest_value" in df.columns:
+            df["oi_macro_delta_pct"] = (df["sum_open_interest_value"] - df["sum_open_interest_value"].rolling(c_30d).mean().bfill()) / (df["sum_open_interest_value"].rolling(c_30d).mean().bfill() + 1e-8)
+
+        # 3. Cross-Asset Trend Alignment (Beta Factor)
+        if "ema_12" in df.columns and "ema_50" in df.columns:
+            df["trend_local"] = np.sign(df["ema_12"] - df["ema_50"])
+            
+            # Fetch BTC trend if available
+            btc_raw = os.path.join(save_root, "BTCUSDT", "15m", "raw.parquet")
+            if symbol != "BTCUSDT" and os.path.exists(btc_raw):
+                btc_df = pd.read_parquet(btc_raw)[["timestamp", "close"]]
+                btc_df["timestamp"] = pd.to_datetime(btc_df["timestamp"])
+                btc_df["btc_ema_12"] = btc_df["close"].ewm(span=12, adjust=False).mean()
+                btc_df["btc_ema_50"] = btc_df["close"].ewm(span=50, adjust=False).mean()
+                btc_df["btc_trend"] = np.sign(btc_df["btc_ema_12"] - btc_df["btc_ema_50"])
+                
+                df = pd.merge_asof(
+                    df.sort_values("timestamp"),
+                    btc_df[["timestamp", "btc_trend"]].sort_values("timestamp"),
+                    on="timestamp",
+                    direction="backward"
+                )
+                df["trend_alignment"] = df["trend_local"] * df["btc_trend"].ffill().fillna(0)
+            else:
+                df["trend_alignment"] = df["trend_local"]
+
+    except Exception as e:
+        print(f"[⚠] Advanced Quant Features error: {e}")
 
     df.dropna(inplace=True)
     df.reset_index(drop=True, inplace=True)

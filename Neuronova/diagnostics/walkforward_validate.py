@@ -35,7 +35,7 @@ def get_purged_cv_splits(n_samples, n_splits=5, embargo=32):
 def run_walkforward_validation():
     symbol = "BTCUSDT"
     interval = "15m"
-    label_path = f"Neuronova/data/{symbol}/{interval}/labeled.parquet"
+    label_path = f"Neuronova/data/{symbol}/{interval}/labeled_elite.parquet"
     
     if not os.path.exists(label_path):
         logging.error(f"Cannot run validation. Data missing at {label_path}")

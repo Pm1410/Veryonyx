@@ -457,7 +457,7 @@ def run_training(model, train_loader, val_loader, optimizer, scheduler,
 def train_tft_organism(symbol="BTCUSDT", interval="15m", seq_len=60, n_trials=15, n_splits=3):
     logging.info(f"\n🚀 Forging Temporal Fusion Transformer Organism for {symbol} {interval}")
 
-    input_file = f"data/{symbol}/{interval}/labeled.parquet"
+    input_file = f"data/{symbol}/{interval}/labeled_elite.parquet"
     if not os.path.exists(input_file):
         raise FileNotFoundError(f"❌ File not found: {input_file}")
 

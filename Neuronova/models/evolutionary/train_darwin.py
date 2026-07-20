@@ -299,7 +299,7 @@ def run_darwin_evolution(symbol="ETHUSDT", interval="15m"):
     # Pre-load data for soft preds to speed up
     df_dict = {
         symbol: {
-            interval: pd.read_parquet(os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/data", symbol, interval, "labeled.parquet")))
+            interval: pd.read_parquet(os.path.abspath(os.path.join(PROJECT_ROOT, "Neuronova/data", symbol, interval, "labeled_elite.parquet")))
         }
     }
     encoder_path = os.path.abspath(os.path.join(PROJECT_ROOT, f"Neuronova/models/trained/Assets/{symbol}/{interval}/Representation Learning/ssl_encoder/{symbol}_{interval}_encoder.pth"))

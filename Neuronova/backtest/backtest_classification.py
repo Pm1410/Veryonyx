@@ -28,7 +28,7 @@ def load_predictions(symbol, interval="15m"):
     return df, os.path.splitext(os.path.basename(pred_file))[0]
 
 def load_prices(symbol, interval="15m"):
-    price_file = os.path.join(PRICE_PATH, symbol, interval, "labeled.parquet")
+    price_file = os.path.join(PRICE_PATH, symbol, interval, "labeled_elite.parquet")
     if not os.path.exists(price_file):
         raise FileNotFoundError(f"❌ Price file not found: {price_file}")
     df = pd.read_parquet(price_file)

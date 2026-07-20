@@ -93,7 +93,7 @@ def run_ssl_encoder(symbol, interval, neuronova_root):
         print(f"  ⚠️ Skipping SSL Encoder — {script.name} not found.")
         return False
 
-    input_path  = str(Path(neuronova_root) / "data" / symbol / interval / "labeled.parquet")
+    input_path  = str(Path(neuronova_root) / "data" / symbol / interval / "labeled_elite.parquet")
     # Exact path matched to what dreamer_config.yaml expects
     output_path = str(Path(neuronova_root) / "models" / "trained" / "ssl" / f"{symbol}_{interval}_encoder.pth")
     config_path = str(Path(neuronova_root) / "config" / "dreamer_config.yaml")
